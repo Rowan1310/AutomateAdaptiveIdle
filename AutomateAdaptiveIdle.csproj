@@ -2,38 +2,38 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFramework>net6.0</TargetFramework>
+    <TargetFramework>net9.0</TargetFramework>
     <RootNamespace>AutomateAdaptiveIdle</RootNamespace>
     <AssemblyName>AutomateAdaptiveIdle</AssemblyName>
-    <EnableDynamicLoading>true</EnableDynamicLoading>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <GamePath Condition="'$(GamePath)' == ''">$(MSBuildThisFileDirectory)game-libs</GamePath>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Lib.Harmony"
-                      Version="2.3.3"
-                      ExcludeAssets="runtime" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <Reference Include="MonoGame.Framework">
-      <HintPath>game-libs/MonoGame.Framework.dll</HintPath>
+    <Reference Include="StardewModdingAPI">
+      <HintPath>$(GamePath)/StardewModdingAPI.dll</HintPath>
       <Private>false</Private>
     </Reference>
 
     <Reference Include="SMAPI.Toolkit.CoreInterfaces">
-      <HintPath>game-libs/SMAPI.Toolkit.CoreInterfaces.dll</HintPath>
+      <HintPath>$(GamePath)/SMAPI.Toolkit.CoreInterfaces.dll</HintPath>
       <Private>false</Private>
     </Reference>
 
     <Reference Include="Stardew Valley">
-      <HintPath>game-libs/Stardew Valley.dll</HintPath>
+      <HintPath>$(GamePath)/Stardew Valley.dll</HintPath>
       <Private>false</Private>
     </Reference>
 
-    <Reference Include="StardewModdingAPI">
-      <HintPath>game-libs/StardewModdingAPI.dll</HintPath>
+    <Reference Include="0Harmony">
+      <HintPath>$(GamePath)/0Harmony.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+
+    <Reference Include="MonoGame.Framework">
+      <HintPath>$(GamePath)/MonoGame.Framework.dll</HintPath>
       <Private>false</Private>
     </Reference>
   </ItemGroup>
