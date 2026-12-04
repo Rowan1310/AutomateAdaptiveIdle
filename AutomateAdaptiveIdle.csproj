@@ -11,11 +11,12 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <Reference Include="0Harmony">
-      <HintPath>game-libs/0Harmony.dll</HintPath>
-      <Private>false</Private>
-    </Reference>
+    <PackageReference Include="Lib.Harmony"
+                      Version="2.3.3"
+                      ExcludeAssets="runtime" />
+  </ItemGroup>
 
+  <ItemGroup>
     <Reference Include="MonoGame.Framework">
       <HintPath>game-libs/MonoGame.Framework.dll</HintPath>
       <Private>false</Private>
