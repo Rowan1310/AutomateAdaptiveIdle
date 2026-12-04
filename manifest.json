@@ -1,0 +1,10 @@
+
+{
+  "Name": "Automate Adaptive Idle",
+  "Author": "Rowan1310",
+  "Version": "1.0.0",
+  "Description": "Reduces Automate processing frequency while all connected machines are processing or disabled.",
+  "UniqueID": "Rowan1310.AutomateAdaptiveIdle",
+  "EntryDll": "AutomateAdaptiveIdle.dll",
+  "MinimumApiVersion": "4.0.0"
+}
