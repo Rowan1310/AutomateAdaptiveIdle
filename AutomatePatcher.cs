@@ -13,11 +13,26 @@ internal static class AutomatePatcher
     private static FieldInfo? CountdownField;
     private static FieldInfo? MachineManagerField;
 
-    private static MethodInfo? GetGroupsMethod;
+    private static object? AutomateInstance;
 
     private static bool IsPatched;
+    private static bool WakePending;
 
-    public static void Apply(Harmony harmony, IMonitor monitor)
+    // Cache reflection supaya tidak mencari method/property
+    // berulang kali untuk setiap mesin.
+    private static readonly Dictionary<Type, MethodInfo>
+        StateMethodCache = new();
+
+    private static readonly Dictionary<Type, PropertyInfo>
+        MachinesPropertyCache = new();
+
+    private static readonly Dictionary<Type, MethodInfo>
+        GroupsMethodCache = new();
+
+    public static void Apply(
+        Harmony harmony,
+        IMonitor monitor
+    )
     {
         if (IsPatched)
             return;
@@ -33,7 +48,7 @@ internal static class AutomatePatcher
             if (automateType == null)
             {
                 monitor.Log(
-                    "Automate was not found. Adaptive idle will remain inactive.",
+                    "Automate was not found. Adaptive idle remains inactive.",
                     LogLevel.Warn
                 );
 
@@ -45,16 +60,6 @@ internal static class AutomatePatcher
                 "OnUpdateTicked"
             );
 
-            if (updateMethod == null)
-            {
-                monitor.Log(
-                    "Could not find Automate.OnUpdateTicked.",
-                    LogLevel.Warn
-                );
-
-                return;
-            }
-
             CountdownField = AccessTools.Field(
                 automateType,
                 "AutomateCountdown"
@@ -65,10 +70,13 @@ internal static class AutomatePatcher
                 "MachineManager"
             );
 
-            if (CountdownField == null || MachineManagerField == null)
+            if (updateMethod == null ||
+                CountdownField == null ||
+                MachineManagerField == null)
             {
                 monitor.Log(
-                    "Could not locate Automate internal fields.",
+                    "Could not locate Automate internal members. " +
+                    "Adaptive idle remains inactive.",
                     LogLevel.Warn
                 );
 
@@ -94,7 +102,8 @@ internal static class AutomatePatcher
             IsPatched = true;
 
             monitor.Log(
-                "Successfully patched Automate update loop.",
+                "Successfully patched Automate update loop. " +
+                "Event-driven wake-up is active.",
                 LogLevel.Info
             );
         }
@@ -103,6 +112,48 @@ internal static class AutomatePatcher
             monitor.Log(
                 $"Failed to patch Automate:\n{ex}",
                 LogLevel.Error
+            );
+        }
+    }
+
+    /// <summary>
+    /// Request an immediate Automate update.
+    /// Called by SMAPI world events.
+    /// </summary>
+    public static void Wake()
+    {
+        try
+        {
+            if (!IsPatched ||
+                !ModEntry.Instance.Config.Enabled)
+            {
+                return;
+            }
+
+            WakePending = true;
+
+            if (AutomateInstance == null ||
+                CountdownField == null)
+            {
+                return;
+            }
+
+            int currentCountdown =
+                (int)(CountdownField.GetValue(AutomateInstance) ?? 0);
+
+            if (currentCountdown > 1)
+            {
+                CountdownField.SetValue(
+                    AutomateInstance,
+                    1
+                );
+            }
+        }
+        catch (Exception ex)
+        {
+            Monitor?.Log(
+                $"Could not wake Automate:\n{ex}",
+                LogLevel.Warn
             );
         }
     }
@@ -116,6 +167,11 @@ internal static class AutomatePatcher
 
         try
         {
+            AutomateInstance = __instance;
+
+            // Consume any wake request received before this update.
+            WakePending = false;
+
             if (!ModEntry.Instance.Config.Enabled)
                 return;
 
@@ -129,22 +185,20 @@ internal static class AutomatePatcher
                 CountdownField.GetValue(__instance) ?? 0
             );
 
-            // Only inspect machine groups when an automation
-            // cycle is about to run.
+            // Do not inspect machines on every game tick.
             if (countdown > 1)
                 return;
 
             if (!AreAllMachinesIdle(__instance))
                 return;
 
-            // Remember that the original Automate update
-            // is about to reach its normal automation cycle.
             __state = true;
         }
         catch (Exception ex)
         {
             Monitor?.Log(
-                $"Idle detection failed; using normal Automate behavior.\n{ex}",
+                $"Idle detection failed. " +
+                $"Using normal Automate behavior.\n{ex}",
                 LogLevel.Warn
             );
 
@@ -165,12 +219,26 @@ internal static class AutomatePatcher
             if (CountdownField == null)
                 return;
 
-            int idleTicks = ModEntry.Instance.Config.IdleIntervalTicks;
+            // An event may have arrived while Automate was
+            // processing this update. Preserve that wake request.
+            if (WakePending)
+            {
+                CountdownField.SetValue(
+                    __instance,
+                    1
+                );
 
-            idleTicks = Math.Clamp(idleTicks, 60, 600);
+                return;
+            }
 
-            // Automate has already performed its normal update.
-            // Extend the next countdown while machines are idle.
+            int idleTicks = Math.Clamp(
+                ModEntry.Instance.Config.IdleIntervalTicks,
+                60,
+                600
+            );
+
+            // Slow down only while every inspected machine
+            // is Processing or Disabled.
             CountdownField.SetValue(
                 __instance,
                 idleTicks
@@ -185,33 +253,43 @@ internal static class AutomatePatcher
         }
     }
 
-    private static bool AreAllMachinesIdle(object automateInstance)
+    private static bool AreAllMachinesIdle(
+        object automateInstance
+    )
     {
         try
         {
             if (MachineManagerField == null)
                 return false;
 
-            object? manager = MachineManagerField.GetValue(
-                automateInstance
-            );
+            object? manager =
+                MachineManagerField.GetValue(automateInstance);
 
             if (manager == null)
                 return false;
 
             Type managerType = manager.GetType();
 
-            MethodInfo? getGroups = managerType.GetMethod(
-                "GetActiveMachineGroups",
-                BindingFlags.Instance |
-                BindingFlags.Public |
-                BindingFlags.NonPublic
+            if (!GroupsMethodCache.TryGetValue(
+                managerType,
+                out MethodInfo? getGroups
+            ))
+            {
+                getGroups = AccessTools.Method(
+                    managerType,
+                    "GetActiveMachineGroups"
+                );
+
+                if (getGroups == null)
+                    return false;
+
+                GroupsMethodCache[managerType] = getGroups;
+            }
+
+            object? result = getGroups.Invoke(
+                manager,
+                null
             );
-
-            if (getGroups == null)
-                return false;
-
-            object? result = getGroups.Invoke(manager, null);
 
             if (result is not IEnumerable groups)
                 return false;
@@ -221,18 +299,27 @@ internal static class AutomatePatcher
                 if (group == null)
                     continue;
 
-                PropertyInfo? machinesProperty = group.GetType()
-                    .GetProperty(
-                        "Machines",
-                        BindingFlags.Instance |
-                        BindingFlags.Public |
-                        BindingFlags.NonPublic
+                Type groupType = group.GetType();
+
+                if (!MachinesPropertyCache.TryGetValue(
+                    groupType,
+                    out PropertyInfo? machinesProperty
+                ))
+                {
+                    machinesProperty = AccessTools.Property(
+                        groupType,
+                        "Machines"
                     );
 
-                if (machinesProperty == null)
-                    return false;
+                    if (machinesProperty == null)
+                        return false;
 
-                object? machinesObject = machinesProperty.GetValue(group);
+                    MachinesPropertyCache[groupType] =
+                        machinesProperty;
+                }
+
+                object? machinesObject =
+                    machinesProperty.GetValue(group);
 
                 if (machinesObject is not IEnumerable machines)
                     return false;
@@ -242,31 +329,49 @@ internal static class AutomatePatcher
                     if (machine == null)
                         continue;
 
-                    MethodInfo? getState = machine.GetType().GetMethod(
-                        "GetState",
-                        BindingFlags.Instance |
-                        BindingFlags.Public |
-                        BindingFlags.NonPublic
+                    Type machineType = machine.GetType();
+
+                    if (!StateMethodCache.TryGetValue(
+                        machineType,
+                        out MethodInfo? getState
+                    ))
+                    {
+                        getState = AccessTools.Method(
+                            machineType,
+                            "GetState"
+                        );
+
+                        if (getState == null)
+                            return false;
+
+                        StateMethodCache[machineType] =
+                            getState;
+                    }
+
+                    object? state = getState.Invoke(
+                        machine,
+                        null
                     );
-
-                    if (getState == null)
-                        return false;
-
-                    object? state = getState.Invoke(machine, null);
 
                     if (state == null)
                         return false;
 
-                    string stateName = state.ToString() ?? "";
+                    string stateName =
+                        state.ToString() ?? "";
 
-                    // Empty is deliberately considered active.
-                    // It may have input waiting in a connected chest.
-                    if (stateName == "Empty" || stateName == "Done")
+                    // Empty: input may be waiting.
+                    // Done: output may be ready.
+                    // Both must keep normal automation active.
+                    if (stateName == "Empty" ||
+                        stateName == "Done")
+                    {
                         return false;
+                    }
 
                     if (stateName != "Processing" &&
                         stateName != "Disabled")
                     {
+                        // Unknown state: fail open.
                         return false;
                     }
                 }
@@ -277,11 +382,12 @@ internal static class AutomatePatcher
         catch (Exception ex)
         {
             Monitor?.Log(
-                $"Could not inspect Automate machine states:\n{ex}",
+                $"Could not inspect Automate machine states. " +
+                $"Using normal automation frequency.\n{ex}",
                 LogLevel.Warn
             );
 
-            // Fail open: never slow Automate when uncertain.
+            // Fail open: never slow Automate if uncertain.
             return false;
         }
     }
