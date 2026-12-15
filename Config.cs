@@ -6,9 +6,8 @@ internal class Config
     public bool Enabled { get; set; } = true;
 
     /// <summary>
-    /// Fallback interval while all machines are processing
-    /// or disabled. Also detects machines that finish processing
-    /// without triggering a world-change event.
+    /// Fallback interval while all active machines are processing
+    /// or disabled. Detects machines that finish without a world event.
     /// </summary>
-    public int IdleIntervalTicks { get; set; } = 120;
+    public int IdleIntervalTicks { get; set; } = 300;
 }
