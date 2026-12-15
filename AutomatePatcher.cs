@@ -1,5 +1,7 @@
 
+using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Reflection;
 using HarmonyLib;
 using StardewModdingAPI;
@@ -18,8 +20,6 @@ internal static class AutomatePatcher
     private static bool IsPatched;
     private static bool WakePending;
 
-    // Cache reflection supaya tidak mencari method/property
-    // berulang kali untuk setiap mesin.
     private static readonly Dictionary<Type, MethodInfo>
         StateMethodCache = new();
 
@@ -28,6 +28,17 @@ internal static class AutomatePatcher
 
     private static readonly Dictionary<Type, MethodInfo>
         GroupsMethodCache = new();
+
+    private sealed class MachineStateValues
+    {
+        public required object Empty { get; init; }
+        public required object Done { get; init; }
+        public required object Processing { get; init; }
+        public required object Disabled { get; init; }
+    }
+
+    private static readonly Dictionary<Type, MachineStateValues>
+        StateValuesCache = new();
 
     public static void Apply(
         Harmony harmony,
@@ -51,7 +62,6 @@ internal static class AutomatePatcher
                     "Automate was not found. Adaptive idle remains inactive.",
                     LogLevel.Warn
                 );
-
                 return;
             }
 
@@ -79,7 +89,6 @@ internal static class AutomatePatcher
                     "Adaptive idle remains inactive.",
                     LogLevel.Warn
                 );
-
                 return;
             }
 
@@ -116,27 +125,19 @@ internal static class AutomatePatcher
         }
     }
 
-    /// <summary>
-    /// Request an immediate Automate update.
-    /// Called by SMAPI world events.
-    /// </summary>
     public static void Wake()
     {
         try
         {
             if (!IsPatched ||
                 !ModEntry.Instance.Config.Enabled)
-            {
                 return;
-            }
 
             WakePending = true;
 
             if (AutomateInstance == null ||
                 CountdownField == null)
-            {
                 return;
-            }
 
             int currentCountdown =
                 (int)(CountdownField.GetValue(AutomateInstance) ?? 0);
@@ -168,8 +169,6 @@ internal static class AutomatePatcher
         try
         {
             AutomateInstance = __instance;
-
-            // Consume any wake request received before this update.
             WakePending = false;
 
             if (!ModEntry.Instance.Config.Enabled)
@@ -185,7 +184,6 @@ internal static class AutomatePatcher
                 CountdownField.GetValue(__instance) ?? 0
             );
 
-            // Do not inspect machines on every game tick.
             if (countdown > 1)
                 return;
 
@@ -197,8 +195,8 @@ internal static class AutomatePatcher
         catch (Exception ex)
         {
             Monitor?.Log(
-                $"Idle detection failed. " +
-                $"Using normal Automate behavior.\n{ex}",
+                "Idle detection failed. " +
+                "Using normal Automate behavior.\n" + ex,
                 LogLevel.Warn
             );
 
@@ -219,15 +217,12 @@ internal static class AutomatePatcher
             if (CountdownField == null)
                 return;
 
-            // An event may have arrived while Automate was
-            // processing this update. Preserve that wake request.
             if (WakePending)
             {
                 CountdownField.SetValue(
                     __instance,
                     1
                 );
-
                 return;
             }
 
@@ -237,8 +232,6 @@ internal static class AutomatePatcher
                 600
             );
 
-            // Slow down only while every inspected machine
-            // is Processing or Disabled.
             CountdownField.SetValue(
                 __instance,
                 idleTicks
@@ -348,6 +341,27 @@ internal static class AutomatePatcher
                             getState;
                     }
 
+                    Type stateType = getState.ReturnType;
+
+                    if (!StateValuesCache.TryGetValue(
+                        stateType,
+                        out MachineStateValues? values
+                    ))
+                    {
+                        if (!stateType.IsEnum)
+                            return false;
+
+                        values = new MachineStateValues
+                        {
+                            Empty = Enum.Parse(stateType, "Empty"),
+                            Done = Enum.Parse(stateType, "Done"),
+                            Processing = Enum.Parse(stateType, "Processing"),
+                            Disabled = Enum.Parse(stateType, "Disabled")
+                        };
+
+                        StateValuesCache[stateType] = values;
+                    }
+
                     object? state = getState.Invoke(
                         machine,
                         null
@@ -356,20 +370,16 @@ internal static class AutomatePatcher
                     if (state == null)
                         return false;
 
-                    string stateName =
-                        state.ToString() ?? "";
-
-                    // Empty: input may be waiting.
-                    // Done: output may be ready.
-                    // Both must keep normal automation active.
-                    if (stateName == "Empty" ||
-                        stateName == "Done")
+                    // Compare enum values directly.
+                    // Avoid creating a state-name string on every scan.
+                    if (Equals(state, values.Empty) ||
+                        Equals(state, values.Done))
                     {
                         return false;
                     }
 
-                    if (stateName != "Processing" &&
-                        stateName != "Disabled")
+                    if (!Equals(state, values.Processing) &&
+                        !Equals(state, values.Disabled))
                     {
                         // Unknown state: fail open.
                         return false;
@@ -382,12 +392,11 @@ internal static class AutomatePatcher
         catch (Exception ex)
         {
             Monitor?.Log(
-                $"Could not inspect Automate machine states. " +
-                $"Using normal automation frequency.\n{ex}",
+                "Could not inspect Automate machine states. " +
+                "Using normal automation frequency.\n" + ex,
                 LogLevel.Warn
             );
 
-            // Fail open: never slow Automate if uncertain.
             return false;
         }
     }
