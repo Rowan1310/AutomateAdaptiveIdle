@@ -2,8 +2,8 @@
 {
   "Name": "Automate Adaptive Idle",
   "Author": "Rowan1310",
-  "Version": "1.1.0",
-  "Description": "Uses event-driven wake-up and adaptive idle scheduling to reduce unnecessary Automate update cycles.",
+  "Version": "1.2.0",
+  "Description": "Reduces unnecessary Automate processing frequency while all active machines are processing or disabled, with event-driven wake-up and statistics.",
   "UniqueID": "Rowan1310.AutomateAdaptiveIdle",
   "EntryDll": "AutomateAdaptiveIdle.dll",
   "MinimumApiVersion": "4.0.0"
