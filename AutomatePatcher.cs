@@ -1,5 +1,6 @@
 
-using System.Collections;
+using System;
+using System.Collections.Generic;
 using System.Reflection;
 using HarmonyLib;
 using StardewModdingAPI;
@@ -12,22 +13,31 @@ internal static class AutomatePatcher
 
     private static FieldInfo? CountdownField;
     private static FieldInfo? MachineManagerField;
+    private static FieldInfo? ActiveMachineGroupsField;
+
+    private static PropertyInfo? JunimoMachineGroupProperty;
+    private static PropertyInfo? HasInternalAutomationProperty;
 
     private static object? AutomateInstance;
 
     private static bool IsPatched;
     private static bool WakePending;
-
     private static int CurrentIdleIntervalTicks;
-
-    private static readonly Dictionary<Type, MethodInfo>
-        StateMethodCache = new();
 
     private static readonly Dictionary<Type, PropertyInfo>
         MachinesPropertyCache = new();
 
-    private static readonly Dictionary<Type, MethodInfo>
-        GroupsMethodCache = new();
+    private static readonly Dictionary<Type, Func<object, bool>>
+        StateReaderCache = new();
+
+    private static readonly HashSet<Type>
+        UnsupportedStateTypes = new();
+
+    private static readonly MethodInfo StateReaderFactoryMethod =
+        typeof(AutomatePatcher).GetMethod(
+            nameof(CreateStateReader),
+            BindingFlags.Static | BindingFlags.NonPublic
+        )!;
 
     public static void Apply(
         Harmony harmony,
@@ -80,6 +90,42 @@ internal static class AutomatePatcher
                 return;
             }
 
+            Type managerType = MachineManagerField.FieldType;
+
+            ActiveMachineGroupsField = AccessTools.Field(
+                managerType,
+                "ActiveMachineGroups"
+            );
+
+            JunimoMachineGroupProperty = AccessTools.Property(
+                managerType,
+                "JunimoMachineGroup"
+            );
+
+            if (ActiveMachineGroupsField == null ||
+                JunimoMachineGroupProperty == null)
+            {
+                monitor.Log(
+                    "Could not locate cached machine-group members.",
+                    LogLevel.Warn
+                );
+                return;
+            }
+
+            HasInternalAutomationProperty = AccessTools.Property(
+                JunimoMachineGroupProperty.PropertyType,
+                "HasInternalAutomation"
+            );
+
+            if (HasInternalAutomationProperty == null)
+            {
+                monitor.Log(
+                    "Could not locate HasInternalAutomation.",
+                    LogLevel.Warn
+                );
+                return;
+            }
+
             MethodInfo prefix = AccessTools.Method(
                 typeof(AutomatePatcher),
                 nameof(Prefix)
@@ -99,7 +145,7 @@ internal static class AutomatePatcher
             IsPatched = true;
 
             monitor.Log(
-                "Adaptive idle with progressive backoff enabled.",
+                "Adaptive idle enabled with cached machine arrays and state delegates.",
                 LogLevel.Info
             );
         }
@@ -120,9 +166,7 @@ internal static class AutomatePatcher
                 !ModEntry.Instance.Config.Enabled)
                 return;
 
-            // Reset progressive backoff.
             CurrentIdleIntervalTicks = 0;
-
             WakePending = true;
 
             if (AutomateInstance == null ||
@@ -160,7 +204,6 @@ internal static class AutomatePatcher
         try
         {
             AutomateInstance = __instance;
-
             WakePending = false;
 
             if (!ModEntry.Instance.Config.Enabled)
@@ -176,7 +219,6 @@ internal static class AutomatePatcher
                 CountdownField.GetValue(__instance) ?? 0
             );
 
-            // Wait until the next actual automation cycle.
             if (countdown > 1)
                 return;
 
@@ -214,7 +256,6 @@ internal static class AutomatePatcher
             if (CountdownField == null)
                 return;
 
-            // An event occurred during automation.
             if (WakePending)
             {
                 CurrentIdleIntervalTicks = 0;
@@ -233,10 +274,8 @@ internal static class AutomatePatcher
                 600
             );
 
-            int maximumInterval = 600;
+            const int maximumInterval = 600;
 
-            // Progressive backoff:
-            // base -> 2x -> 3x -> 4x -> maximum.
             if (CurrentIdleIntervalTicks <= 0)
             {
                 CurrentIdleIntervalTicks = baseInterval;
@@ -271,7 +310,10 @@ internal static class AutomatePatcher
     {
         try
         {
-            if (MachineManagerField == null)
+            if (MachineManagerField == null ||
+                ActiveMachineGroupsField == null ||
+                JunimoMachineGroupProperty == null ||
+                HasInternalAutomationProperty == null)
                 return false;
 
             object? manager =
@@ -280,109 +322,32 @@ internal static class AutomatePatcher
             if (manager == null)
                 return false;
 
-            Type managerType = manager.GetType();
+            object? junimoGroup =
+                JunimoMachineGroupProperty.GetValue(manager);
 
-            if (!GroupsMethodCache.TryGetValue(
-                managerType,
-                out MethodInfo? getGroups
-            ))
+            if (junimoGroup != null &&
+                HasInternalAutomationProperty.GetValue(junimoGroup) is bool hasAutomation &&
+                hasAutomation)
             {
-                getGroups = AccessTools.Method(
-                    managerType,
-                    "GetActiveMachineGroups"
-                );
-
-                if (getGroups == null)
+                if (!AreMachinesIdle(junimoGroup))
                     return false;
-
-                GroupsMethodCache[managerType] = getGroups;
             }
 
-            object? result = getGroups.Invoke(
-                manager,
-                null
-            );
+            object? activeGroupsObject =
+                ActiveMachineGroupsField.GetValue(manager);
 
-            if (result is not IEnumerable groups)
+            if (activeGroupsObject is not Array activeGroups)
                 return false;
 
-            foreach (object? group in groups)
+            for (int i = 0; i < activeGroups.Length; i++)
             {
+                object? group = activeGroups.GetValue(i);
+
                 if (group == null)
                     continue;
 
-                Type groupType = group.GetType();
-
-                if (!MachinesPropertyCache.TryGetValue(
-                    groupType,
-                    out PropertyInfo? machinesProperty
-                ))
-                {
-                    machinesProperty = AccessTools.Property(
-                        groupType,
-                        "Machines"
-                    );
-
-                    if (machinesProperty == null)
-                        return false;
-
-                    MachinesPropertyCache[groupType] =
-                        machinesProperty;
-                }
-
-                object? machinesObject =
-                    machinesProperty.GetValue(group);
-
-                if (machinesObject is not IEnumerable machines)
+                if (!AreMachinesIdle(group))
                     return false;
-
-                foreach (object? machine in machines)
-                {
-                    if (machine == null)
-                        continue;
-
-                    Type machineType = machine.GetType();
-
-                    if (!StateMethodCache.TryGetValue(
-                        machineType,
-                        out MethodInfo? getState
-                    ))
-                    {
-                        getState = AccessTools.Method(
-                            machineType,
-                            "GetState"
-                        );
-
-                        if (getState == null)
-                            return false;
-
-                        StateMethodCache[machineType] =
-                            getState;
-                    }
-
-                    object? state = getState.Invoke(
-                        machine,
-                        null
-                    );
-
-                    if (state == null)
-                        return false;
-
-                    string stateName =
-                        state.ToString() ?? "";
-
-                    if (stateName == "Empty" ||
-                        stateName == "Done")
-                    {
-                        return false;
-                    }
-
-                    if (stateName != "Processing" &&
-                        stateName != "Disabled")
-                    {
-                        return false;
-                    }
-                }
             }
 
             return true;
@@ -397,5 +362,141 @@ internal static class AutomatePatcher
 
             return false;
         }
+    }
+
+    private static bool AreMachinesIdle(object group)
+    {
+        Type groupType = group.GetType();
+
+        if (!MachinesPropertyCache.TryGetValue(
+            groupType,
+            out PropertyInfo? machinesProperty
+        ))
+        {
+            machinesProperty = AccessTools.Property(
+                groupType,
+                "Machines"
+            );
+
+            if (machinesProperty == null)
+                return false;
+
+            MachinesPropertyCache[groupType] = machinesProperty;
+        }
+
+        object? machinesObject = machinesProperty.GetValue(group);
+
+        if (machinesObject is not Array machines)
+            return false;
+
+        for (int i = 0; i < machines.Length; i++)
+        {
+            object? machine = machines.GetValue(i);
+
+            if (machine == null)
+                continue;
+
+            Func<object, bool>? stateReader =
+                GetStateReader(machine.GetType());
+
+            if (stateReader == null || !stateReader(machine))
+                return false;
+        }
+
+        return true;
+    }
+
+    private static Func<object, bool>? GetStateReader(
+        Type machineType
+    )
+    {
+        if (StateReaderCache.TryGetValue(
+            machineType,
+            out Func<object, bool>? cachedReader
+        ))
+            return cachedReader;
+
+        if (UnsupportedStateTypes.Contains(machineType))
+            return null;
+
+        MethodInfo? getState = AccessTools.Method(
+            machineType,
+            "GetState"
+        );
+
+        if (getState == null || !getState.ReturnType.IsEnum)
+        {
+            UnsupportedStateTypes.Add(machineType);
+            return null;
+        }
+
+        try
+        {
+            Type returnType = getState.ReturnType;
+
+            Type delegateType = typeof(Func<,>).MakeGenericType(
+                machineType,
+                returnType
+            );
+
+            Delegate typedStateDelegate =
+                getState.CreateDelegate(delegateType);
+
+            MethodInfo factory = StateReaderFactoryMethod.MakeGenericMethod(
+                machineType,
+                returnType
+            );
+
+            Func<object, bool>? reader =
+                factory.Invoke(
+                    null,
+                    new object[] { typedStateDelegate }
+                ) as Func<object, bool>;
+
+            if (reader == null)
+            {
+                UnsupportedStateTypes.Add(machineType);
+                return null;
+            }
+
+            StateReaderCache[machineType] = reader;
+            return reader;
+        }
+        catch (Exception ex)
+        {
+            UnsupportedStateTypes.Add(machineType);
+
+            Monitor?.Log(
+                $"Could not create cached state reader for {machineType.FullName}. " +
+                $"Using normal automation frequency.\n{ex}",
+                LogLevel.Warn
+            );
+
+            return null;
+        }
+    }
+
+    private static Func<object, bool> CreateStateReader<TMachine, TState>(
+        Delegate stateDelegate
+    )
+        where TState : struct, Enum
+    {
+        Func<TMachine, TState> getState =
+            (Func<TMachine, TState>)stateDelegate;
+
+        TState processing = Enum.Parse<TState>("Processing");
+        TState disabled = Enum.Parse<TState>("Disabled");
+
+        return machine =>
+        {
+            TState state = getState((TMachine)machine);
+
+            return EqualityComparer<TState>.Default.Equals(
+                       state, processing
+                   ) ||
+                   EqualityComparer<TState>.Default.Equals(
+                       state, disabled
+                   );
+        };
     }
 }
