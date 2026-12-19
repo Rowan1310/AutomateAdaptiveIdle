@@ -1,7 +1,5 @@
 
-using System;
 using System.Collections;
-using System.Collections.Generic;
 using System.Reflection;
 using HarmonyLib;
 using StardewModdingAPI;
@@ -18,13 +16,10 @@ internal static class AutomatePatcher
     private static object? AutomateInstance;
 
     private static bool IsPatched;
+    private static bool WakePending;
 
-    private static long IdleChecks;
-    private static long IdleDetections;
-    private static long ExtendedIntervals;
-    private static long WakeRequests;
-    private static long MachinesInspected;
-
+    // Cache reflection supaya tidak mencari method/property
+    // berulang kali untuk setiap mesin.
     private static readonly Dictionary<Type, MethodInfo>
         StateMethodCache = new();
 
@@ -33,17 +28,6 @@ internal static class AutomatePatcher
 
     private static readonly Dictionary<Type, MethodInfo>
         GroupsMethodCache = new();
-
-    private sealed class MachineStateValues
-    {
-        public required object Empty { get; init; }
-        public required object Done { get; init; }
-        public required object Processing { get; init; }
-        public required object Disabled { get; init; }
-    }
-
-    private static readonly Dictionary<Type, MachineStateValues>
-        StateValuesCache = new();
 
     public static void Apply(
         Harmony harmony,
@@ -67,6 +51,7 @@ internal static class AutomatePatcher
                     "Automate was not found. Adaptive idle remains inactive.",
                     LogLevel.Warn
                 );
+
                 return;
             }
 
@@ -94,6 +79,7 @@ internal static class AutomatePatcher
                     "Adaptive idle remains inactive.",
                     LogLevel.Warn
                 );
+
                 return;
             }
 
@@ -117,7 +103,7 @@ internal static class AutomatePatcher
 
             monitor.Log(
                 "Successfully patched Automate update loop. " +
-                "Adaptive idle 1.2.0 is active.",
+                "Event-driven wake-up is active.",
                 LogLevel.Info
             );
         }
@@ -130,19 +116,27 @@ internal static class AutomatePatcher
         }
     }
 
+    /// <summary>
+    /// Request an immediate Automate update.
+    /// Called by SMAPI world events.
+    /// </summary>
     public static void Wake()
     {
         try
         {
             if (!IsPatched ||
                 !ModEntry.Instance.Config.Enabled)
+            {
                 return;
+            }
 
-            WakeRequests++;
+            WakePending = true;
 
             if (AutomateInstance == null ||
                 CountdownField == null)
+            {
                 return;
+            }
 
             int currentCountdown =
                 (int)(CountdownField.GetValue(AutomateInstance) ?? 0);
@@ -175,6 +169,9 @@ internal static class AutomatePatcher
         {
             AutomateInstance = __instance;
 
+            // Consume any wake request received before this update.
+            WakePending = false;
+
             if (!ModEntry.Instance.Config.Enabled)
                 return;
 
@@ -188,24 +185,20 @@ internal static class AutomatePatcher
                 CountdownField.GetValue(__instance) ?? 0
             );
 
-            // Only inspect machines when Automate is about to run
-            // its normal automation cycle.
+            // Do not inspect machines on every game tick.
             if (countdown > 1)
                 return;
-
-            IdleChecks++;
 
             if (!AreAllMachinesIdle(__instance))
                 return;
 
-            IdleDetections++;
             __state = true;
         }
         catch (Exception ex)
         {
             Monitor?.Log(
-                "Idle detection failed. " +
-                "Using normal Automate behavior.\n" + ex,
+                $"Idle detection failed. " +
+                $"Using normal Automate behavior.\n{ex}",
                 LogLevel.Warn
             );
 
@@ -226,20 +219,30 @@ internal static class AutomatePatcher
             if (CountdownField == null)
                 return;
 
+            // An event may have arrived while Automate was
+            // processing this update. Preserve that wake request.
+            if (WakePending)
+            {
+                CountdownField.SetValue(
+                    __instance,
+                    1
+                );
+
+                return;
+            }
+
             int idleTicks = Math.Clamp(
                 ModEntry.Instance.Config.IdleIntervalTicks,
                 60,
                 600
             );
 
-            // Let the current Automate cycle finish normally.
-            // Only extend the next cycle interval.
+            // Slow down only while every inspected machine
+            // is Processing or Disabled.
             CountdownField.SetValue(
                 __instance,
                 idleTicks
             );
-
-            ExtendedIntervals++;
         }
         catch (Exception ex)
         {
@@ -326,8 +329,6 @@ internal static class AutomatePatcher
                     if (machine == null)
                         continue;
 
-                    MachinesInspected++;
-
                     Type machineType = machine.GetType();
 
                     if (!StateMethodCache.TryGetValue(
@@ -347,27 +348,6 @@ internal static class AutomatePatcher
                             getState;
                     }
 
-                    Type stateType = getState.ReturnType;
-
-                    if (!StateValuesCache.TryGetValue(
-                        stateType,
-                        out MachineStateValues? values
-                    ))
-                    {
-                        if (!stateType.IsEnum)
-                            return false;
-
-                        values = new MachineStateValues
-                        {
-                            Empty = Enum.Parse(stateType, "Empty"),
-                            Done = Enum.Parse(stateType, "Done"),
-                            Processing = Enum.Parse(stateType, "Processing"),
-                            Disabled = Enum.Parse(stateType, "Disabled")
-                        };
-
-                        StateValuesCache[stateType] = values;
-                    }
-
                     object? state = getState.Invoke(
                         machine,
                         null
@@ -376,20 +356,22 @@ internal static class AutomatePatcher
                     if (state == null)
                         return false;
 
-                    // Empty: can receive input.
-                    // Done: has output ready.
-                    // Both need normal Automate processing.
-                    if (Equals(state, values.Empty) ||
-                        Equals(state, values.Done))
+                    string stateName =
+                        state.ToString() ?? "";
+
+                    // Empty: input may be waiting.
+                    // Done: output may be ready.
+                    // Both must keep normal automation active.
+                    if (stateName == "Empty" ||
+                        stateName == "Done")
                     {
                         return false;
                     }
 
-                    // Only Processing and Disabled are considered idle.
-                    // Unknown states fail open for compatibility.
-                    if (!Equals(state, values.Processing) &&
-                        !Equals(state, values.Disabled))
+                    if (stateName != "Processing" &&
+                        stateName != "Disabled")
                     {
+                        // Unknown state: fail open.
                         return false;
                     }
                 }
@@ -400,59 +382,13 @@ internal static class AutomatePatcher
         catch (Exception ex)
         {
             Monitor?.Log(
-                "Could not inspect Automate machine states. " +
-                "Using normal automation frequency.\n" + ex,
+                $"Could not inspect Automate machine states. " +
+                $"Using normal automation frequency.\n{ex}",
                 LogLevel.Warn
             );
 
+            // Fail open: never slow Automate if uncertain.
             return false;
         }
-    }
-
-    public static void LogStats()
-    {
-        if (Monitor == null)
-            return;
-
-        Monitor.Log(
-            "=== Automate Adaptive Idle Statistics ===",
-            LogLevel.Info
-        );
-
-        Monitor.Log(
-            $"Idle checks: {IdleChecks}",
-            LogLevel.Info
-        );
-
-        Monitor.Log(
-            $"Idle detections: {IdleDetections}",
-            LogLevel.Info
-        );
-
-        Monitor.Log(
-            $"Extended intervals: {ExtendedIntervals}",
-            LogLevel.Info
-        );
-
-        Monitor.Log(
-            $"Wake requests: {WakeRequests}",
-            LogLevel.Info
-        );
-
-        Monitor.Log(
-            $"Machines inspected: {MachinesInspected}",
-            LogLevel.Info
-        );
-
-        Monitor.Log(
-            "==========================================",
-            LogLevel.Info
-        );
-
-        IdleChecks = 0;
-        IdleDetections = 0;
-        ExtendedIntervals = 0;
-        WakeRequests = 0;
-        MachinesInspected = 0;
     }
 }
