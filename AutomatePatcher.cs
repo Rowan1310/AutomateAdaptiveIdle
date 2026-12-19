@@ -18,8 +18,8 @@ internal static class AutomatePatcher
     private static bool IsPatched;
     private static bool WakePending;
 
-    // Cache reflection supaya tidak mencari method/property
-    // berulang kali untuk setiap mesin.
+    private static int CurrentIdleIntervalTicks;
+
     private static readonly Dictionary<Type, MethodInfo>
         StateMethodCache = new();
 
@@ -48,10 +48,9 @@ internal static class AutomatePatcher
             if (automateType == null)
             {
                 monitor.Log(
-                    "Automate was not found. Adaptive idle remains inactive.",
+                    "Automate was not found. Adaptive idle inactive.",
                     LogLevel.Warn
                 );
-
                 return;
             }
 
@@ -75,11 +74,9 @@ internal static class AutomatePatcher
                 MachineManagerField == null)
             {
                 monitor.Log(
-                    "Could not locate Automate internal members. " +
-                    "Adaptive idle remains inactive.",
+                    "Could not locate Automate internal members.",
                     LogLevel.Warn
                 );
-
                 return;
             }
 
@@ -102,8 +99,7 @@ internal static class AutomatePatcher
             IsPatched = true;
 
             monitor.Log(
-                "Successfully patched Automate update loop. " +
-                "Event-driven wake-up is active.",
+                "Adaptive idle with progressive backoff enabled.",
                 LogLevel.Info
             );
         }
@@ -116,32 +112,28 @@ internal static class AutomatePatcher
         }
     }
 
-    /// <summary>
-    /// Request an immediate Automate update.
-    /// Called by SMAPI world events.
-    /// </summary>
     public static void Wake()
     {
         try
         {
             if (!IsPatched ||
                 !ModEntry.Instance.Config.Enabled)
-            {
                 return;
-            }
+
+            // Reset progressive backoff.
+            CurrentIdleIntervalTicks = 0;
 
             WakePending = true;
 
             if (AutomateInstance == null ||
                 CountdownField == null)
-            {
                 return;
-            }
 
-            int currentCountdown =
-                (int)(CountdownField.GetValue(AutomateInstance) ?? 0);
+            int countdown = (int)(
+                CountdownField.GetValue(AutomateInstance) ?? 0
+            );
 
-            if (currentCountdown > 1)
+            if (countdown > 1)
             {
                 CountdownField.SetValue(
                     AutomateInstance,
@@ -169,7 +161,6 @@ internal static class AutomatePatcher
         {
             AutomateInstance = __instance;
 
-            // Consume any wake request received before this update.
             WakePending = false;
 
             if (!ModEntry.Instance.Config.Enabled)
@@ -185,12 +176,15 @@ internal static class AutomatePatcher
                 CountdownField.GetValue(__instance) ?? 0
             );
 
-            // Do not inspect machines on every game tick.
+            // Wait until the next actual automation cycle.
             if (countdown > 1)
                 return;
 
             if (!AreAllMachinesIdle(__instance))
+            {
+                CurrentIdleIntervalTicks = 0;
                 return;
+            }
 
             __state = true;
         }
@@ -202,6 +196,7 @@ internal static class AutomatePatcher
                 LogLevel.Warn
             );
 
+            CurrentIdleIntervalTicks = 0;
             __state = false;
         }
     }
@@ -219,10 +214,11 @@ internal static class AutomatePatcher
             if (CountdownField == null)
                 return;
 
-            // An event may have arrived while Automate was
-            // processing this update. Preserve that wake request.
+            // An event occurred during automation.
             if (WakePending)
             {
+                CurrentIdleIntervalTicks = 0;
+
                 CountdownField.SetValue(
                     __instance,
                     1
@@ -231,17 +227,31 @@ internal static class AutomatePatcher
                 return;
             }
 
-            int idleTicks = Math.Clamp(
+            int baseInterval = Math.Clamp(
                 ModEntry.Instance.Config.IdleIntervalTicks,
                 60,
                 600
             );
 
-            // Slow down only while every inspected machine
-            // is Processing or Disabled.
+            int maximumInterval = 600;
+
+            // Progressive backoff:
+            // base -> 2x -> 3x -> 4x -> maximum.
+            if (CurrentIdleIntervalTicks <= 0)
+            {
+                CurrentIdleIntervalTicks = baseInterval;
+            }
+            else
+            {
+                CurrentIdleIntervalTicks = Math.Min(
+                    CurrentIdleIntervalTicks + baseInterval,
+                    maximumInterval
+                );
+            }
+
             CountdownField.SetValue(
                 __instance,
-                idleTicks
+                CurrentIdleIntervalTicks
             );
         }
         catch (Exception ex)
@@ -250,6 +260,8 @@ internal static class AutomatePatcher
                 $"Couldn't adjust Automate countdown:\n{ex}",
                 LogLevel.Warn
             );
+
+            CurrentIdleIntervalTicks = 0;
         }
     }
 
@@ -359,9 +371,6 @@ internal static class AutomatePatcher
                     string stateName =
                         state.ToString() ?? "";
 
-                    // Empty: input may be waiting.
-                    // Done: output may be ready.
-                    // Both must keep normal automation active.
                     if (stateName == "Empty" ||
                         stateName == "Done")
                     {
@@ -371,7 +380,6 @@ internal static class AutomatePatcher
                     if (stateName != "Processing" &&
                         stateName != "Disabled")
                     {
-                        // Unknown state: fail open.
                         return false;
                     }
                 }
@@ -382,12 +390,11 @@ internal static class AutomatePatcher
         catch (Exception ex)
         {
             Monitor?.Log(
-                $"Could not inspect Automate machine states. " +
+                "Could not inspect machine states. " +
                 $"Using normal automation frequency.\n{ex}",
                 LogLevel.Warn
             );
 
-            // Fail open: never slow Automate if uncertain.
             return false;
         }
     }
