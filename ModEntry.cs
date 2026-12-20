@@ -1,4 +1,3 @@
-
 using System;
 using System.Collections.Generic;
 using HarmonyLib;
@@ -6,12 +5,15 @@ using Netcode;
 using StardewModdingAPI;
 using StardewModdingAPI.Events;
 using StardewValley;
+using StardewValley.Menus;
 using SObject = StardewValley.Object;
 
 namespace Rowan1310.AutomateAdaptiveIdle;
 
 internal sealed class ModEntry : Mod
 {
+    private const long InventoryWakeDebounceMs = 500;
+
     internal static ModEntry Instance { get; private set; } = null!;
 
     internal Config Config { get; private set; } = new();
@@ -19,6 +21,8 @@ internal sealed class ModEntry : Mod
     private Harmony? HarmonyInstance;
 
     private readonly HashSet<SObject> ObservedMachines = new();
+
+    private long LastInventoryWakeTickMs;
 
     private static readonly HashSet<string> MonitoredMachineNames =
         new(StringComparer.OrdinalIgnoreCase)
@@ -57,6 +61,8 @@ internal sealed class ModEntry : Mod
         helper.Events.World.LargeTerrainFeatureListChanged += OnWorldChanged;
 
         helper.Events.World.ChestInventoryChanged += OnChestInventoryChanged;
+        helper.Events.Player.InventoryChanged += OnInventoryChanged;
+        helper.Events.Display.MenuChanged += OnMenuChanged;
 
         Monitor.Log("Automate Adaptive Idle initialized.", LogLevel.Info);
     }
@@ -101,6 +107,28 @@ internal sealed class ModEntry : Mod
         );
 
         AutomatePatcher.Wake("ChestInventoryChanged");
+    }
+
+    private void OnInventoryChanged(object? sender, InventoryChangedEventArgs e)
+    {
+        if (!Context.IsWorldReady || !e.IsLocalPlayer)
+            return;
+
+        long nowMs = Environment.TickCount64;
+        if (nowMs - LastInventoryWakeTickMs < InventoryWakeDebounceMs)
+            return;
+
+        LastInventoryWakeTickMs = nowMs;
+        AutomatePatcher.Wake("PlayerInventoryChanged");
+    }
+
+    private void OnMenuChanged(object? sender, MenuChangedEventArgs e)
+    {
+        if (e.OldMenu is not ItemGrabMenu)
+            return;
+
+        Monitor.Log("ItemGrabMenu closed; waking Automate.", LogLevel.Trace);
+        AutomatePatcher.Wake("ChestMenuClosed");
     }
 
     private void RefreshMachineSubscriptions()
