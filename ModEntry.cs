@@ -1,3 +1,4 @@
+
 using System;
 using System.Collections.Generic;
 using HarmonyLib;
@@ -13,6 +14,7 @@ namespace Rowan1310.AutomateAdaptiveIdle;
 internal sealed class ModEntry : Mod
 {
     private const long InventoryWakeDebounceMs = 500;
+    private const string JunimoChestGlobalInventoryId = "JunimoChests";
 
     internal static ModEntry Instance { get; private set; } = null!;
 
@@ -101,6 +103,24 @@ internal sealed class ModEntry : Mod
         ChestInventoryChangedEventArgs e
     )
     {
+        // Junimo Chests share one global team inventory.
+        // Any Junimo Chest inventory change should wake Automate.
+        if (string.Equals(
+            e.Chest.GlobalInventoryId,
+            JunimoChestGlobalInventoryId,
+            StringComparison.Ordinal
+        ))
+        {
+            Monitor.Log(
+                $"JUNIMO CHEST EVENT RECEIVED. Location: {e.Location.Name}",
+                LogLevel.Trace
+            );
+
+            AutomatePatcher.Wake("JunimoChestInventoryChanged");
+            return;
+        }
+
+        // Normal chest inventory change.
         Monitor.Log(
             $"CHEST EVENT RECEIVED. Location: {e.Location.Name}",
             LogLevel.Trace
@@ -115,6 +135,7 @@ internal sealed class ModEntry : Mod
             return;
 
         long nowMs = Environment.TickCount64;
+
         if (nowMs - LastInventoryWakeTickMs < InventoryWakeDebounceMs)
             return;
 
