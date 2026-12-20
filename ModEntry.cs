@@ -119,7 +119,6 @@ internal sealed class ModEntry : Mod
         ChestInventoryChangedEventArgs e
     )
     {
-        // Chest changes are potential input/output activity.
         AutomatePatcher.Wake();
     }
 
@@ -128,7 +127,6 @@ internal sealed class ModEntry : Mod
         if (!Context.IsWorldReady)
             return;
 
-        // Remove old subscriptions first.
         foreach (SObject machine in ObservedMachines)
         {
             machine.minutesUntilReady.fieldChangeEvent -=
@@ -166,13 +164,11 @@ internal sealed class ModEntry : Mod
     }
 
     private static void OnMinutesUntilReadyChanged(
-        NetFieldBase<int, NetInt> field,
+        NetIntDelta field,
         int oldValue,
         int newValue
     )
     {
-        // Only wake when processing has finished.
-        // Starting a machine (0 -> positive) is not a completion.
         if (oldValue > 0 && newValue <= 0)
             AutomatePatcher.Wake();
     }
@@ -188,6 +184,7 @@ internal sealed class ModEntry : Mod
             }
 
             ObservedMachines.Clear();
+
             HarmonyInstance?.UnpatchAll(ModManifest.UniqueID);
         }
 
