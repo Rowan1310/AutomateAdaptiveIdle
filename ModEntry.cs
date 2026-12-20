@@ -42,76 +42,52 @@ internal sealed class ModEntry : Mod
     public override void Entry(IModHelper helper)
     {
         Instance = this;
-
         Config = helper.ReadConfig<Config>();
 
         HarmonyInstance = new Harmony(ModManifest.UniqueID);
 
         helper.Events.GameLoop.GameLaunched += OnGameLaunched;
-
         helper.Events.GameLoop.SaveLoaded += OnSaveLoaded;
         helper.Events.GameLoop.DayStarted += OnDayStarted;
 
         helper.Events.World.ObjectListChanged += OnWorldChanged;
         helper.Events.World.BuildingListChanged += OnWorldChanged;
         helper.Events.World.LocationListChanged += OnWorldChanged;
-
         helper.Events.World.TerrainFeatureListChanged += OnWorldChanged;
         helper.Events.World.LargeTerrainFeatureListChanged += OnWorldChanged;
 
         helper.Events.World.ChestInventoryChanged += OnChestInventoryChanged;
 
-        Monitor.Log(
-            "Automate Adaptive Idle initialized.",
-            LogLevel.Info
-        );
+        Monitor.Log("Automate Adaptive Idle initialized.", LogLevel.Info);
     }
 
-    private void OnGameLaunched(
-        object? sender,
-        GameLaunchedEventArgs e
-    )
+    private void OnGameLaunched(object? sender, GameLaunchedEventArgs e)
     {
         if (!Config.Enabled)
         {
-            Monitor.Log(
-                "Adaptive idle disabled.",
-                LogLevel.Info
-            );
+            Monitor.Log("Adaptive idle disabled.", LogLevel.Info);
             return;
         }
 
-        AutomatePatcher.Apply(
-            HarmonyInstance!,
-            Monitor
-        );
+        AutomatePatcher.Apply(HarmonyInstance!, Monitor);
     }
 
-    private void OnSaveLoaded(
-        object? sender,
-        SaveLoadedEventArgs e
-    )
+    private void OnSaveLoaded(object? sender, SaveLoadedEventArgs e)
     {
         RefreshMachineSubscriptions();
-        AutomatePatcher.Wake();
+        AutomatePatcher.Wake("SaveLoaded");
     }
 
-    private void OnDayStarted(
-        object? sender,
-        DayStartedEventArgs e
-    )
+    private void OnDayStarted(object? sender, DayStartedEventArgs e)
     {
         RefreshMachineSubscriptions();
-        AutomatePatcher.Wake();
+        AutomatePatcher.Wake("DayStarted");
     }
 
-    private void OnWorldChanged(
-        object? sender,
-        EventArgs e
-    )
+    private void OnWorldChanged(object? sender, EventArgs e)
     {
         RefreshMachineSubscriptions();
-        AutomatePatcher.Wake();
+        AutomatePatcher.Wake("WorldChanged");
     }
 
     private void OnChestInventoryChanged(
@@ -119,7 +95,12 @@ internal sealed class ModEntry : Mod
         ChestInventoryChangedEventArgs e
     )
     {
-        AutomatePatcher.Wake();
+        Monitor.Log(
+            $"CHEST EVENT RECEIVED. Location: {e.Location.Name}",
+            LogLevel.Trace
+        );
+
+        AutomatePatcher.Wake("ChestInventoryChanged");
     }
 
     private void RefreshMachineSubscriptions()
@@ -153,7 +134,7 @@ internal sealed class ModEntry : Mod
         }
 
         Monitor.Log(
-            $"Machine event subscriptions refreshed: {subscribed}.",
+            $"Machine subscriptions refreshed: {subscribed}.",
             LogLevel.Trace
         );
     }
@@ -170,7 +151,7 @@ internal sealed class ModEntry : Mod
     )
     {
         if (oldValue > 0 && newValue <= 0)
-            AutomatePatcher.Wake();
+            AutomatePatcher.Wake("MachineReady");
     }
 
     protected override void Dispose(bool disposing)
@@ -184,7 +165,6 @@ internal sealed class ModEntry : Mod
             }
 
             ObservedMachines.Clear();
-
             HarmonyInstance?.UnpatchAll(ModManifest.UniqueID);
         }
 
