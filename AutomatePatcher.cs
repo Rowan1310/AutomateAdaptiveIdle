@@ -16,10 +16,7 @@ internal static class AutomatePatcher
     private static int WakeGeneration;
     private static bool IsPatched;
 
-    public static void Apply(
-        Harmony harmony,
-        IMonitor monitor
-    )
+    public static void Apply(Harmony harmony, IMonitor monitor)
     {
         if (IsPatched)
             return;
@@ -38,10 +35,7 @@ internal static class AutomatePatcher
 
             if (automateType == null || machineGroupType == null)
             {
-                monitor.Log(
-                    "Could not locate Automate ModEntry or MachineGroup. No patches were applied; Automate will remain untouched.",
-                    LogLevel.Warn
-                );
+                monitor.Log("Automate types not found.", LogLevel.Warn);
                 return;
             }
 
@@ -50,7 +44,7 @@ internal static class AutomatePatcher
                 "OnUpdateTicked"
             );
 
-            MethodInfo? automateGroupMethod = AccessTools.Method(
+            MethodInfo? groupMethod = AccessTools.Method(
                 machineGroupType,
                 "Automate"
             );
@@ -60,16 +54,11 @@ internal static class AutomatePatcher
                 "AutomateCountdown"
             );
 
-            if (
-                updateMethod == null ||
-                automateGroupMethod == null ||
-                countdownField == null
-            )
+            if (updateMethod == null ||
+                groupMethod == null ||
+                countdownField == null)
             {
-                monitor.Log(
-                    "Could not locate required Automate members. No patches were applied; Automate will remain untouched.",
-                    LogLevel.Warn
-                );
+                monitor.Log("Required Automate members not found.", LogLevel.Warn);
                 return;
             }
 
@@ -88,14 +77,11 @@ internal static class AutomatePatcher
                 nameof(MachineGroupPrefix)
             )!;
 
-            // Gate the actual machine processing first.
             harmony.Patch(
-                automateGroupMethod,
+                groupMethod,
                 prefix: new HarmonyMethod(groupPrefix)
             );
 
-            // Keep Automate's complete update method running.
-            // This preserves GMCM registration and reload bookkeeping.
             harmony.Patch(
                 updateMethod,
                 prefix: new HarmonyMethod(updatePrefix),
@@ -103,42 +89,41 @@ internal static class AutomatePatcher
             );
 
             CountdownField = countdownField;
-
             Interlocked.Exchange(ref AutomationAwake, 1);
 
             IsPatched = true;
 
             monitor.Log(
-                "Event-driven Automate patch installed on MachineGroup.Automate.",
+                "AdaptiveIdle diagnostic patch installed.",
                 LogLevel.Info
             );
         }
         catch (Exception ex)
         {
-            // Fail open: never leave Automate blocked after an error.
             CountdownField = null;
-
             Interlocked.Exchange(ref AutomationAwake, 1);
-
             IsPatched = false;
 
             monitor.Log(
-                $"Failed to install event-driven patch. Automate will remain allowed to run:\n{ex}",
+                $"Patch failed. Automate remains allowed:\n{ex}",
                 LogLevel.Error
             );
         }
     }
 
-    public static void Wake()
+    public static void Wake(string reason)
     {
         if (!IsPatched)
             return;
 
-        // Every event gets a new generation.
-        Interlocked.Increment(ref WakeGeneration);
+        int generation = Interlocked.Increment(ref WakeGeneration);
 
-        // Keep the active state until a complete cycle finishes.
         Interlocked.Exchange(ref AutomationAwake, 1);
+
+        Monitor?.Log(
+            $"WAKE RECEIVED: {reason}. Generation: {generation}",
+            LogLevel.Trace
+        );
     }
 
     private static void UpdatePrefix(
@@ -148,42 +133,61 @@ internal static class AutomatePatcher
     {
         __state = Volatile.Read(ref WakeGeneration);
 
-        if (Volatile.Read(ref AutomationAwake) == 1)
+        if (Volatile.Read(ref AutomationAwake) != 1)
+            return;
+
+        try
         {
-            try
-            {
-                // Trigger the next complete Automate cycle.
-                CountdownField?.SetValue(__instance, 0);
-            }
-            catch (Exception ex)
-            {
-                Monitor?.Log(
-                    $"Couldn't reset Automate countdown. Normal timing will be used:\n{ex}",
-                    LogLevel.Warn
-                );
-            }
+            CountdownField?.SetValue(__instance, 0);
+
+            Monitor?.Log(
+                "UPDATE PREFIX: Automate awake; countdown reset.",
+                LogLevel.Trace
+            );
+        }
+        catch (Exception ex)
+        {
+            Monitor?.Log(
+                $"Countdown reset failed:\n{ex}",
+                LogLevel.Warn
+            );
         }
     }
 
     private static void UpdatePostfix(int __state)
     {
-        // Sleep only after the entire update cycle.
-        // If a new event arrived during processing,
-        // preserve the awake state for the next cycle.
         if (Volatile.Read(ref WakeGeneration) == __state)
         {
             Interlocked.Exchange(ref AutomationAwake, 0);
+
+            Monitor?.Log(
+                "UPDATE POSTFIX: Automate entered sleep.",
+                LogLevel.Trace
+            );
         }
         else
         {
             Interlocked.Exchange(ref AutomationAwake, 1);
+
+            Monitor?.Log(
+                "UPDATE POSTFIX: New wake event detected; staying awake.",
+                LogLevel.Trace
+            );
         }
     }
 
     private static bool MachineGroupPrefix()
     {
-        // This is called for each machine group.
-        // All groups in an active cycle remain allowed.
-        return Volatile.Read(ref AutomationAwake) == 1;
+        bool allowed = Volatile.Read(ref AutomationAwake) == 1;
+
+        if (allowed)
+        {
+            Monitor?.Log(
+                "MACHINE GROUP: Processing allowed.",
+                LogLevel.Trace
+            );
+        }
+
+        return allowed;
     }
 }
