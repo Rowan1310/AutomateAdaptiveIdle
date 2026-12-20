@@ -12,7 +12,8 @@ internal static class AutomatePatcher
     private static IMonitor? Monitor;
     private static FieldInfo? CountdownField;
 
-    private static int WakeRequested = 1;
+    private static int AutomationAwake = 1;
+    private static int WakeGeneration;
     private static bool IsPatched;
 
     public static void Apply(
@@ -31,10 +32,14 @@ internal static class AutomatePatcher
                 "Pathoschild.Stardew.Automate.ModEntry"
             );
 
-            if (automateType == null)
+            Type? machineGroupType = AccessTools.TypeByName(
+                "Pathoschild.Stardew.Automate.Framework.MachineGroup"
+            );
+
+            if (automateType == null || machineGroupType == null)
             {
                 monitor.Log(
-                    "Automate was not found.",
+                    "Could not locate Automate ModEntry or MachineGroup. No patches were applied; Automate will remain untouched.",
                     LogLevel.Warn
                 );
                 return;
@@ -45,41 +50,80 @@ internal static class AutomatePatcher
                 "OnUpdateTicked"
             );
 
-            CountdownField = AccessTools.Field(
+            MethodInfo? automateGroupMethod = AccessTools.Method(
+                machineGroupType,
+                "Automate"
+            );
+
+            FieldInfo? countdownField = AccessTools.Field(
                 automateType,
                 "AutomateCountdown"
             );
 
-            if (updateMethod == null || CountdownField == null)
+            if (
+                updateMethod == null ||
+                automateGroupMethod == null ||
+                countdownField == null
+            )
             {
                 monitor.Log(
-                    "Could not locate Automate update members.",
+                    "Could not locate required Automate members. No patches were applied; Automate will remain untouched.",
                     LogLevel.Warn
                 );
                 return;
             }
 
-            MethodInfo prefix = AccessTools.Method(
+            MethodInfo updatePrefix = AccessTools.Method(
                 typeof(AutomatePatcher),
-                nameof(Prefix)
+                nameof(UpdatePrefix)
             )!;
 
+            MethodInfo updatePostfix = AccessTools.Method(
+                typeof(AutomatePatcher),
+                nameof(UpdatePostfix)
+            )!;
+
+            MethodInfo groupPrefix = AccessTools.Method(
+                typeof(AutomatePatcher),
+                nameof(MachineGroupPrefix)
+            )!;
+
+            // Gate the actual machine processing first.
+            harmony.Patch(
+                automateGroupMethod,
+                prefix: new HarmonyMethod(groupPrefix)
+            );
+
+            // Keep Automate's complete update method running.
+            // This preserves GMCM registration and reload bookkeeping.
             harmony.Patch(
                 updateMethod,
-                prefix: new HarmonyMethod(prefix)
+                prefix: new HarmonyMethod(updatePrefix),
+                postfix: new HarmonyMethod(updatePostfix)
             );
+
+            CountdownField = countdownField;
+
+            Interlocked.Exchange(ref AutomationAwake, 1);
 
             IsPatched = true;
 
             monitor.Log(
-                "Event-driven Automate patch installed.",
+                "Event-driven Automate patch installed on MachineGroup.Automate.",
                 LogLevel.Info
             );
         }
         catch (Exception ex)
         {
+            // Fail open: never leave Automate blocked after an error.
+            CountdownField = null;
+
+            Interlocked.Exchange(ref AutomationAwake, 1);
+
+            IsPatched = false;
+
             monitor.Log(
-                $"Failed to install event-driven patch:\n{ex}",
+                $"Failed to install event-driven patch. Automate will remain allowed to run:\n{ex}",
                 LogLevel.Error
             );
         }
@@ -90,32 +134,56 @@ internal static class AutomatePatcher
         if (!IsPatched)
             return;
 
-        Interlocked.Exchange(ref WakeRequested, 1);
+        // Every event gets a new generation.
+        Interlocked.Increment(ref WakeGeneration);
+
+        // Keep the active state until a complete cycle finishes.
+        Interlocked.Exchange(ref AutomationAwake, 1);
     }
 
-    private static bool Prefix(object __instance)
+    private static void UpdatePrefix(
+        object __instance,
+        out int __state
+    )
     {
-        try
+        __state = Volatile.Read(ref WakeGeneration);
+
+        if (Volatile.Read(ref AutomationAwake) == 1)
         {
-            // No event: skip Automate's entire update method.
-            if (Interlocked.Exchange(ref WakeRequested, 0) == 0)
-                return false;
-
-            // Ensure Automate doesn't reject the requested run
-            // because its own countdown hasn't expired.
-            CountdownField?.SetValue(__instance, 0);
-
-            return true;
+            try
+            {
+                // Trigger the next complete Automate cycle.
+                CountdownField?.SetValue(__instance, 0);
+            }
+            catch (Exception ex)
+            {
+                Monitor?.Log(
+                    $"Couldn't reset Automate countdown. Normal timing will be used:\n{ex}",
+                    LogLevel.Warn
+                );
+            }
         }
-        catch (Exception ex)
+    }
+
+    private static void UpdatePostfix(int __state)
+    {
+        // Sleep only after the entire update cycle.
+        // If a new event arrived during processing,
+        // preserve the awake state for the next cycle.
+        if (Volatile.Read(ref WakeGeneration) == __state)
         {
-            Monitor?.Log(
-                $"Event-driven update failed:\n{ex}",
-                LogLevel.Error
-            );
-
-            // Fail safe: allow vanilla Automate to run.
-            return true;
+            Interlocked.Exchange(ref AutomationAwake, 0);
         }
+        else
+        {
+            Interlocked.Exchange(ref AutomationAwake, 1);
+        }
+    }
+
+    private static bool MachineGroupPrefix()
+    {
+        // This is called for each machine group.
+        // All groups in an active cycle remain allowed.
+        return Volatile.Read(ref AutomationAwake) == 1;
     }
 }
