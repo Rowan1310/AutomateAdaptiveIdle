@@ -15,12 +15,14 @@ internal sealed class ModEntry : Mod
 {
     private const long InventoryWakeDebounceMs = 500;
     private const string JunimoChestGlobalInventoryId = "JunimoChests";
+    private const string DeluxeGrabberFixUniqueId = "Rafia.DeluxeGrabberFix";
 
     internal static ModEntry Instance { get; private set; } = null!;
 
     internal Config Config { get; private set; } = new();
 
     private Harmony? HarmonyInstance;
+    private IDeluxeGrabberFixApi? DeluxeGrabberFixApi;
 
     private readonly HashSet<SObject> ObservedMachines = new();
 
@@ -78,6 +80,60 @@ internal sealed class ModEntry : Mod
         }
 
         AutomatePatcher.Apply(HarmonyInstance!, Monitor);
+        ConnectDeluxeGrabberFix();
+    }
+
+    private void ConnectDeluxeGrabberFix()
+    {
+        try
+        {
+            DeluxeGrabberFixApi =
+                Helper.ModRegistry.GetApi<IDeluxeGrabberFixApi>(
+                    DeluxeGrabberFixUniqueId
+                );
+
+            if (DeluxeGrabberFixApi is null)
+            {
+                Monitor.Log(
+                    "DeluxeGrabberFix API not found; its grab events will be ignored.",
+                    LogLevel.Trace
+                );
+                return;
+            }
+
+            DeluxeGrabberFixApi.OnItemGrabbed +=
+                OnDeluxeGrabberFixItemGrabbed;
+
+            Monitor.Log(
+                "Connected to DeluxeGrabberFix OnItemGrabbed API event.",
+                LogLevel.Info
+            );
+        }
+        catch (Exception ex)
+        {
+            DeluxeGrabberFixApi = null;
+
+            Monitor.Log(
+                $"Could not connect to DeluxeGrabberFix API. {ex}",
+                LogLevel.Warn
+            );
+        }
+    }
+
+    private void OnDeluxeGrabberFixItemGrabbed(
+        Item item,
+        GameLocation location
+    )
+    {
+        if (!Config.Enabled || !Context.IsWorldReady)
+            return;
+
+        Monitor.Log(
+            $"DELUXE GRABBER FIX EVENT RECEIVED: {item.QualifiedItemId} at {location.Name}",
+            LogLevel.Trace
+        );
+
+        AutomatePatcher.Wake("DeluxeGrabberFixItemGrabbed");
     }
 
     private void OnSaveLoaded(object? sender, SaveLoadedEventArgs e)
@@ -103,8 +159,6 @@ internal sealed class ModEntry : Mod
         ChestInventoryChangedEventArgs e
     )
     {
-        // Junimo Chests share one global team inventory.
-        // Any Junimo Chest inventory change should wake Automate.
         if (string.Equals(
             e.Chest.GlobalInventoryId,
             JunimoChestGlobalInventoryId,
@@ -120,7 +174,6 @@ internal sealed class ModEntry : Mod
             return;
         }
 
-        // Normal chest inventory change.
         Monitor.Log(
             $"CHEST EVENT RECEIVED. Location: {e.Location.Name}",
             LogLevel.Trace
@@ -129,26 +182,38 @@ internal sealed class ModEntry : Mod
         AutomatePatcher.Wake("ChestInventoryChanged");
     }
 
-    private void OnInventoryChanged(object? sender, InventoryChangedEventArgs e)
+    private void OnInventoryChanged(
+        object? sender,
+        InventoryChangedEventArgs e
+    )
     {
         if (!Context.IsWorldReady || !e.IsLocalPlayer)
             return;
 
         long nowMs = Environment.TickCount64;
 
-        if (nowMs - LastInventoryWakeTickMs < InventoryWakeDebounceMs)
+        if (nowMs - LastInventoryWakeTickMs <
+            InventoryWakeDebounceMs)
             return;
 
         LastInventoryWakeTickMs = nowMs;
+
         AutomatePatcher.Wake("PlayerInventoryChanged");
     }
 
-    private void OnMenuChanged(object? sender, MenuChangedEventArgs e)
+    private void OnMenuChanged(
+        object? sender,
+        MenuChangedEventArgs e
+    )
     {
         if (e.OldMenu is not ItemGrabMenu)
             return;
 
-        Monitor.Log("ItemGrabMenu closed; waking Automate.", LogLevel.Trace);
+        Monitor.Log(
+            "ItemGrabMenu closed; waking Automate.",
+            LogLevel.Trace
+        );
+
         AutomatePatcher.Wake("ChestMenuClosed");
     }
 
@@ -207,6 +272,14 @@ internal sealed class ModEntry : Mod
     {
         if (disposing)
         {
+            if (DeluxeGrabberFixApi is not null)
+            {
+                DeluxeGrabberFixApi.OnItemGrabbed -=
+                    OnDeluxeGrabberFixItemGrabbed;
+
+                DeluxeGrabberFixApi = null;
+            }
+
             foreach (SObject machine in ObservedMachines)
             {
                 machine.minutesUntilReady.fieldChangeEvent -=
@@ -214,6 +287,7 @@ internal sealed class ModEntry : Mod
             }
 
             ObservedMachines.Clear();
+
             HarmonyInstance?.UnpatchAll(ModManifest.UniqueID);
         }
 
