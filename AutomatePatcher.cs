@@ -9,10 +9,12 @@ namespace Rowan1310.AutomateAdaptiveIdle;
 
 internal static class AutomatePatcher
 {
+    private const int AwakeDurationTicks = 120;
+
     private static IMonitor? Monitor;
     private static FieldInfo? CountdownField;
 
-    private static int AutomationAwake = 1;
+    private static int AwakeTicksRemaining;
     private static int WakeGeneration;
     private static bool IsPatched;
 
@@ -35,7 +37,10 @@ internal static class AutomatePatcher
 
             if (automateType == null || machineGroupType == null)
             {
-                monitor.Log("Automate types not found.", LogLevel.Warn);
+                monitor.Log(
+                    "Automate types not found. Patch was not installed.",
+                    LogLevel.Warn
+                );
                 return;
             }
 
@@ -58,7 +63,10 @@ internal static class AutomatePatcher
                 groupMethod == null ||
                 countdownField == null)
             {
-                monitor.Log("Required Automate members not found.", LogLevel.Warn);
+                monitor.Log(
+                    "Required Automate members not found. Patch was not installed.",
+                    LogLevel.Warn
+                );
                 return;
             }
 
@@ -89,23 +97,25 @@ internal static class AutomatePatcher
             );
 
             CountdownField = countdownField;
-            Interlocked.Exchange(ref AutomationAwake, 1);
+
+            Interlocked.Exchange(ref AwakeTicksRemaining, 0);
+            Interlocked.Exchange(ref WakeGeneration, 0);
 
             IsPatched = true;
 
             monitor.Log(
-                "AdaptiveIdle diagnostic patch installed.",
+                $"Adaptive event-driven patch installed. Awake window: {AwakeDurationTicks} ticks.",
                 LogLevel.Info
             );
         }
         catch (Exception ex)
         {
             CountdownField = null;
-            Interlocked.Exchange(ref AutomationAwake, 1);
+            Interlocked.Exchange(ref AwakeTicksRemaining, 0);
             IsPatched = false;
 
             monitor.Log(
-                $"Patch failed. Automate remains allowed:\n{ex}",
+                $"Patch failed:\n{ex}",
                 LogLevel.Error
             );
         }
@@ -116,12 +126,17 @@ internal static class AutomatePatcher
         if (!IsPatched)
             return;
 
-        int generation = Interlocked.Increment(ref WakeGeneration);
+        int generation = Interlocked.Increment(
+            ref WakeGeneration
+        );
 
-        Interlocked.Exchange(ref AutomationAwake, 1);
+        Interlocked.Exchange(
+            ref AwakeTicksRemaining,
+            AwakeDurationTicks
+        );
 
         Monitor?.Log(
-            $"WAKE RECEIVED: {reason}. Generation: {generation}",
+            $"WAKE: {reason}. Generation: {generation}. Active window: {AwakeDurationTicks} ticks.",
             LogLevel.Trace
         );
     }
@@ -133,22 +148,17 @@ internal static class AutomatePatcher
     {
         __state = Volatile.Read(ref WakeGeneration);
 
-        if (Volatile.Read(ref AutomationAwake) != 1)
+        if (Volatile.Read(ref AwakeTicksRemaining) <= 0)
             return;
 
         try
         {
             CountdownField?.SetValue(__instance, 0);
-
-            Monitor?.Log(
-                "UPDATE PREFIX: Automate awake; countdown reset.",
-                LogLevel.Trace
-            );
         }
         catch (Exception ex)
         {
             Monitor?.Log(
-                $"Countdown reset failed:\n{ex}",
+                $"Could not reset Automate countdown:\n{ex}",
                 LogLevel.Warn
             );
         }
@@ -156,21 +166,29 @@ internal static class AutomatePatcher
 
     private static void UpdatePostfix(int __state)
     {
-        if (Volatile.Read(ref WakeGeneration) == __state)
-        {
-            Interlocked.Exchange(ref AutomationAwake, 0);
+        if (Volatile.Read(ref WakeGeneration) != __state)
+            return;
 
-            Monitor?.Log(
-                "UPDATE POSTFIX: Automate entered sleep.",
-                LogLevel.Trace
+        int remaining = Volatile.Read(
+            ref AwakeTicksRemaining
+        );
+
+        if (remaining <= 0)
+            return;
+
+        int after = Interlocked.Decrement(
+            ref AwakeTicksRemaining
+        );
+
+        if (after <= 0)
+        {
+            Interlocked.Exchange(
+                ref AwakeTicksRemaining,
+                0
             );
-        }
-        else
-        {
-            Interlocked.Exchange(ref AutomationAwake, 1);
 
             Monitor?.Log(
-                "UPDATE POSTFIX: New wake event detected; staying awake.",
+                "SLEEP: Automate active window expired.",
                 LogLevel.Trace
             );
         }
@@ -178,7 +196,9 @@ internal static class AutomatePatcher
 
     private static bool MachineGroupPrefix()
     {
-        bool allowed = Volatile.Read(ref AutomationAwake) == 1;
+        bool allowed = Volatile.Read(
+            ref AwakeTicksRemaining
+        ) > 0;
 
         if (allowed)
         {
