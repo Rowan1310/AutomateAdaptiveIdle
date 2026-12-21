@@ -219,7 +219,7 @@ internal sealed class ModEntry : Mod
                 continue;
 
             // AutoGrabber bukan Chest dan bukan mesin dalam daftar ini.
-            // Peti internal AutoGrabber juga bukan objek yang ditempatkan
+            // Peti internal AutoGrabber bukan objek yang ditempatkan
             // langsung di location.Objects.
             if (IsMonitoredMachine(obj) || obj is Chest)
                 return true;
@@ -237,7 +237,7 @@ internal sealed class ModEntry : Mod
         RefreshPending = true;
         RefreshQuietTicksRemaining = EventQuietTicks;
 
-        // Wake akan otomatis diabaikan selama jadwal normal pagi.
+        // Wake otomatis diabaikan selama jadwal normal pagi.
         ScheduleWake(reason);
     }
 
@@ -352,20 +352,20 @@ internal sealed class ModEntry : Mod
         if (!Config.Enabled || !Context.IsWorldReady)
             return;
 
-        // Tidak ada pemicu chest selama jadwal pagi.
+        // Tidak ada pemicu Wake selama jadwal normal 06:00–06:20.
         if (IsNormalMorningWindow)
         {
             SuppressedScheduledWakeEvents++;
             return;
         }
 
-        // Abaikan perubahan yang berasal dari proses Automate sendiri.
+        // Abaikan perubahan inventory yang berasal dari proses Automate.
         if (AutomatePatcher.IsProcessing)
             return;
 
         Chest chest = e.Chest;
 
-        // Junimo Chest tetap menjadi pemicu di luar jadwal pagi.
+        // Junimo Chest tetap menjadi pemicu Wake.
         if (string.Equals(
             chest.GlobalInventoryId,
             JunimoChestGlobalInventoryId,
@@ -376,18 +376,22 @@ internal sealed class ModEntry : Mod
             return;
         }
 
-        // Hanya chest yang benar-benar ditempatkan di lokasi
-        // yang boleh menjadi pemicu.
+        // Pastikan tile sumber event benar-benar ditempati Chest.
+        // Tidak menggunakan ReferenceEquals karena referensi objek
+        // dari event tidak selalu harus identik dengan objek di map.
         //
-        // Ini juga mengecualikan chest internal AutoGrabber.
+        // Chest internal AutoGrabber tidak ditempatkan langsung
+        // sebagai objek Chest di location.Objects, sehingga diabaikan.
         if (!e.Location.Objects.TryGetValue(
                 chest.TileLocation,
-                out SObject placedChest
-            )
-            || !ReferenceEquals(placedChest, chest))
+                out SObject placedObject
+            ))
         {
             return;
         }
+
+        if (placedObject is not Chest)
+            return;
 
         ScheduleWake("ChestInventoryChanged");
     }
