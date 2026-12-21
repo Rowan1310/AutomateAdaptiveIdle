@@ -1,5 +1,6 @@
 
 using System;
+using System.Diagnostics;
 using System.Reflection;
 using System.Threading;
 using HarmonyLib;
@@ -13,14 +14,25 @@ internal static class AutomatePatcher
 
     private static IMonitor? Monitor;
     private static FieldInfo? CountdownField;
+    private static PropertyInfo? MachinesProperty;
 
     private static int AwakeTicksRemaining;
     private static int WakeGeneration;
-
-    // Generasi Wake terakhir yang sudah mereset countdown.
     private static int LastAppliedWakeGeneration;
 
+    // Diagnostik MachineGroup.Automate.
+    private static long DiagnosticGroupCalls;
+    private static long DiagnosticMachineCount;
+    private static long DiagnosticElapsedTimestampTicks;
+    private static int DiagnosticLargestGroup;
+
     private static bool IsPatched;
+
+    private struct GroupDiagnosticState
+    {
+        public bool Enabled;
+        public long StartTimestamp;
+    }
 
     public static void Apply(Harmony harmony, IMonitor monitor)
     {
@@ -63,9 +75,16 @@ internal static class AutomatePatcher
                 "AutomateCountdown"
             );
 
+            PropertyInfo? machinesProperty =
+                machineGroupType.GetProperty(
+                    "Machines",
+                    BindingFlags.Instance | BindingFlags.Public
+                );
+
             if (updateMethod == null ||
                 groupMethod == null ||
-                countdownField == null)
+                countdownField == null ||
+                machinesProperty == null)
             {
                 monitor.Log(
                     "Required Automate members not found. Patch was not installed.",
@@ -89,9 +108,15 @@ internal static class AutomatePatcher
                 nameof(MachineGroupPrefix)
             )!;
 
+            MethodInfo groupPostfix = AccessTools.Method(
+                typeof(AutomatePatcher),
+                nameof(MachineGroupPostfix)
+            )!;
+
             harmony.Patch(
                 groupMethod,
-                prefix: new HarmonyMethod(groupPrefix)
+                prefix: new HarmonyMethod(groupPrefix),
+                postfix: new HarmonyMethod(groupPostfix)
             );
 
             harmony.Patch(
@@ -101,21 +126,25 @@ internal static class AutomatePatcher
             );
 
             CountdownField = countdownField;
+            MachinesProperty = machinesProperty;
 
             Interlocked.Exchange(ref AwakeTicksRemaining, 0);
             Interlocked.Exchange(ref WakeGeneration, 0);
             Interlocked.Exchange(ref LastAppliedWakeGeneration, 0);
 
+            ResetDiagnostics();
+
             IsPatched = true;
 
             monitor.Log(
-                $"Adaptive event-driven patch installed. Awake window: {AwakeDurationTicks} ticks.",
+                $"Adaptive event-driven patch installed. Awake window: {AwakeDurationTicks} ticks. MachineGroup diagnostics enabled.",
                 LogLevel.Info
             );
         }
         catch (Exception ex)
         {
             CountdownField = null;
+            MachinesProperty = null;
 
             Interlocked.Exchange(ref AwakeTicksRemaining, 0);
             Interlocked.Exchange(ref WakeGeneration, 0);
@@ -144,10 +173,20 @@ internal static class AutomatePatcher
             AwakeDurationTicks
         );
 
+        ResetDiagnostics();
+
         Monitor?.Log(
             $"WAKE: {reason}. Generation: {generation}. Active window: {AwakeDurationTicks} ticks.",
             LogLevel.Trace
         );
+    }
+
+    private static void ResetDiagnostics()
+    {
+        Interlocked.Exchange(ref DiagnosticGroupCalls, 0);
+        Interlocked.Exchange(ref DiagnosticMachineCount, 0);
+        Interlocked.Exchange(ref DiagnosticElapsedTimestampTicks, 0);
+        Interlocked.Exchange(ref DiagnosticLargestGroup, 0);
     }
 
     private static void UpdatePrefix(
@@ -164,7 +203,6 @@ internal static class AutomatePatcher
         if (Volatile.Read(ref AwakeTicksRemaining) <= 0)
             return;
 
-        // Countdown hanya direset sekali untuk setiap Wake baru.
         if (Volatile.Read(
                 ref LastAppliedWakeGeneration
             ) == generation)
@@ -197,8 +235,6 @@ internal static class AutomatePatcher
 
     private static void UpdatePostfix(int __state)
     {
-        // Wake baru selama proses Automate:
-        // jangan mengurangi durasi aktif untuk tick ini.
         if (Volatile.Read(ref WakeGeneration) != __state)
             return;
 
@@ -220,6 +256,8 @@ internal static class AutomatePatcher
                 0
             );
 
+            LogDiagnosticSummary();
+
             Monitor?.Log(
                 "SLEEP: Automate active window expired.",
                 LogLevel.Trace
@@ -227,10 +265,127 @@ internal static class AutomatePatcher
         }
     }
 
-    private static bool MachineGroupPrefix()
+    // ---------------------------------------------------------
+    // MACHINE GROUP DIAGNOSTICS
+    // ---------------------------------------------------------
+
+    private static bool MachineGroupPrefix(
+        object __instance,
+        out GroupDiagnosticState __state
+    )
     {
-        return Volatile.Read(
-            ref AwakeTicksRemaining
-        ) > 0;
+        __state = default;
+
+        if (Volatile.Read(ref AwakeTicksRemaining) <= 0)
+            return false;
+
+        __state.Enabled = true;
+        __state.StartTimestamp = Stopwatch.GetTimestamp();
+
+        try
+        {
+            int machineCount = 0;
+
+            if (MachinesProperty?.GetValue(__instance) is Array machines)
+                machineCount = machines.Length;
+
+            Interlocked.Increment(
+                ref DiagnosticGroupCalls
+            );
+
+            Interlocked.Add(
+                ref DiagnosticMachineCount,
+                machineCount
+            );
+
+            UpdateLargestGroup(machineCount);
+        }
+        catch (Exception ex)
+        {
+            Monitor?.Log(
+                $"MachineGroup diagnostic count failed: {ex.Message}",
+                LogLevel.Trace
+            );
+        }
+
+        return true;
+    }
+
+    private static void MachineGroupPostfix(
+        GroupDiagnosticState __state
+    )
+    {
+        if (!__state.Enabled)
+            return;
+
+        long elapsed = Stopwatch.GetTimestamp()
+            - __state.StartTimestamp;
+
+        if (elapsed > 0)
+        {
+            Interlocked.Add(
+                ref DiagnosticElapsedTimestampTicks,
+                elapsed
+            );
+        }
+    }
+
+    private static void UpdateLargestGroup(int count)
+    {
+        int current;
+
+        do
+        {
+            current = Volatile.Read(
+                ref DiagnosticLargestGroup
+            );
+
+            if (count <= current)
+                return;
+
+        } while (
+            Interlocked.CompareExchange(
+                ref DiagnosticLargestGroup,
+                count,
+                current
+            ) != current
+        );
+    }
+
+    private static void LogDiagnosticSummary()
+    {
+        long groups = Interlocked.Read(
+            ref DiagnosticGroupCalls
+        );
+
+        long machines = Interlocked.Read(
+            ref DiagnosticMachineCount
+        );
+
+        long elapsedTicks = Interlocked.Read(
+            ref DiagnosticElapsedTimestampTicks
+        );
+
+        int largestGroup = Volatile.Read(
+            ref DiagnosticLargestGroup
+        );
+
+        double totalMilliseconds =
+            elapsedTicks * 1000.0 / Stopwatch.Frequency;
+
+        double averageMilliseconds =
+            groups > 0
+                ? totalMilliseconds / groups
+                : 0;
+
+        Monitor?.Log(
+            $"AUTOMATE DIAGNOSTICS: " +
+            $"Group calls={groups}, " +
+            $"Machine entries={machines}, " +
+            $"Largest group={largestGroup}, " +
+            $"Total processing={totalMilliseconds:F2} ms, " +
+            $"Average/group={averageMilliseconds:F2} ms.",
+            LogLevel.Trace
+        );
     }
 }
