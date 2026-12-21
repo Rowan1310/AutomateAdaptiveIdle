@@ -8,6 +8,7 @@ using Netcode;
 using StardewModdingAPI;
 using StardewModdingAPI.Events;
 using StardewValley;
+using StardewValley.Menus;
 using StardewValley.Objects;
 using SObject = StardewValley.Object;
 
@@ -16,11 +17,8 @@ namespace Rowan1310.AutomateAdaptiveIdle;
 internal sealed class ModEntry : Mod
 {
     private const int EventQuietTicks = 2;
-
-    // 06:00 sampai sebelum 06:20 = Automate berjalan normal.
     private const int NormalModeStartTime = 600;
     private const int AdaptiveModeStartTime = 620;
-
     private const string JunimoChestGlobalInventoryId = "JunimoChests";
 
     internal static ModEntry Instance { get; private set; } = null!;
@@ -39,6 +37,8 @@ internal sealed class ModEntry : Mod
     private int RefreshQuietTicksRemaining;
 
     private bool LastNormalModeState;
+    private bool ChestStorageMenuOpen;
+
     private int SuppressedScheduledWakeEvents;
 
     private static readonly HashSet<string> MonitoredMachineNames =
@@ -64,6 +64,10 @@ internal sealed class ModEntry : Mod
         Game1.timeOfDay >= NormalModeStartTime &&
         Game1.timeOfDay < AdaptiveModeStartTime;
 
+    // AAI OFF jika jadwal pagi aktif ATAU menu penyimpanan terbuka.
+    private bool IsNormalModeActive =>
+        IsNormalMorningWindow || ChestStorageMenuOpen;
+
     public override void Entry(IModHelper helper)
     {
         Instance = this;
@@ -75,6 +79,8 @@ internal sealed class ModEntry : Mod
         helper.Events.GameLoop.SaveLoaded += OnSaveLoaded;
         helper.Events.GameLoop.DayStarted += OnDayStarted;
         helper.Events.GameLoop.UpdateTicked += OnUpdateTicked;
+
+        helper.Events.Display.MenuChanged += OnMenuChanged;
 
         helper.Events.World.ObjectListChanged += OnObjectListChanged;
         helper.Events.World.BuildingListChanged += OnBuildingListChanged;
@@ -116,8 +122,19 @@ internal sealed class ModEntry : Mod
         if (!Config.Enabled)
             return;
 
+        ChestStorageMenuOpen =
+            IsStorageChestMenu(Game1.activeClickableMenu);
+
+        LastNormalModeState = IsNormalModeActive;
+
+        AutomatePatcher.SetNormalSchedule(
+            LastNormalModeState
+        );
+
         RefreshMachineSubscriptions();
-        ScheduleWake("SaveLoaded");
+
+        if (!LastNormalModeState)
+            ScheduleWake("SaveLoaded");
     }
 
     private void OnDayStarted(
@@ -129,6 +146,48 @@ internal sealed class ModEntry : Mod
             return;
 
         ScheduleWorldRefresh("DayStarted");
+    }
+
+    // Hanya ItemGrabMenu dengan context berupa Chest.
+    // Treasure chest memancing dan menu AutoGrabber tidak ikut.
+    private static bool IsStorageChestMenu(object? menu)
+    {
+        return menu is ItemGrabMenu itemMenu
+            && itemMenu.context is Chest;
+    }
+
+    private void OnMenuChanged(
+        object? sender,
+        MenuChangedEventArgs e
+    )
+    {
+        if (!Config.Enabled || !Context.IsWorldReady)
+            return;
+
+        bool wasOpen = ChestStorageMenuOpen;
+
+        ChestStorageMenuOpen =
+            IsStorageChestMenu(e.NewMenu);
+
+        if (wasOpen == ChestStorageMenuOpen)
+            return;
+
+        if (ChestStorageMenuOpen)
+        {
+            Monitor.Log(
+                "Storage chest menu opened.",
+                LogLevel.Trace
+            );
+        }
+        else
+        {
+            Monitor.Log(
+                "Storage chest menu closed.",
+                LogLevel.Trace
+            );
+        }
+
+        SyncNormalModeState("ChestStorageMenuClosed");
     }
 
     private void OnObjectListChanged(
@@ -218,9 +277,6 @@ internal sealed class ModEntry : Mod
             if (changedObject is not SObject obj)
                 continue;
 
-            // AutoGrabber bukan Chest dan bukan mesin dalam daftar ini.
-            // Peti internal AutoGrabber bukan objek yang ditempatkan
-            // langsung di location.Objects.
             if (IsMonitoredMachine(obj) || obj is Chest)
                 return true;
         }
@@ -233,11 +289,9 @@ internal sealed class ModEntry : Mod
         if (!Config.Enabled || !Context.IsWorldReady)
             return;
 
-        // Refresh daftar mesin tetap diperbolehkan kapan saja.
         RefreshPending = true;
         RefreshQuietTicksRemaining = EventQuietTicks;
 
-        // Wake otomatis diabaikan selama jadwal normal pagi.
         ScheduleWake(reason);
     }
 
@@ -246,8 +300,8 @@ internal sealed class ModEntry : Mod
         if (!Config.Enabled || !Context.IsWorldReady)
             return;
 
-        // Tidak ada Wake selama 06:00–06:20.
-        if (IsNormalMorningWindow)
+        // Jangan antrekan Wake selama AAI OFF.
+        if (IsNormalModeActive)
         {
             SuppressedScheduledWakeEvents++;
             return;
@@ -255,6 +309,58 @@ internal sealed class ModEntry : Mod
 
         PendingWakeReasons.Add(reason);
         WakeQuietTicksRemaining = EventQuietTicks;
+    }
+
+    // Mengelola satu sumber status AAI OFF:
+    // jadwal pagi atau menu penyimpanan.
+    private void SyncNormalModeState(string wakeReason)
+    {
+        bool normalModeActive = IsNormalModeActive;
+
+        if (normalModeActive == LastNormalModeState)
+            return;
+
+        LastNormalModeState = normalModeActive;
+
+        PendingWakeReasons.Clear();
+        WakeQuietTicksRemaining = 0;
+
+        if (normalModeActive)
+        {
+            AutomatePatcher.SetNormalSchedule(true);
+
+            string reason = ChestStorageMenuOpen
+                ? "storage chest menu"
+                : "06:00 morning schedule";
+
+            Monitor.Log(
+                $"AAI OFF: {reason}. Automate uses its original countdown.",
+                LogLevel.Info
+            );
+
+            return;
+        }
+
+        // AAI ON kembali.
+        AutomatePatcher.SetNormalSchedule(false);
+
+        Monitor.Log(
+            $"AAI ON: {wakeReason}. Starting a 30-tick Wake window.",
+            LogLevel.Info
+        );
+
+        // Wake langsung, tidak menunggu antrean 2 tick.
+        AutomatePatcher.Wake(wakeReason);
+
+        if (wakeReason == "MorningScheduleEnded")
+        {
+            Monitor.Log(
+                $"Suppressed events during normal mode: {SuppressedScheduledWakeEvents}.",
+                LogLevel.Trace
+            );
+
+            SuppressedScheduledWakeEvents = 0;
+        }
     }
 
     private void OnUpdateTicked(
@@ -265,46 +371,9 @@ internal sealed class ModEntry : Mod
         if (!Config.Enabled || !Context.IsWorldReady)
             return;
 
-        bool normalMorningActive = IsNormalMorningWindow;
+        // Menangani pergantian 06:00 dan 06:20.
+        SyncNormalModeState("MorningScheduleEnded");
 
-        // Deteksi masuk atau keluar jadwal pagi.
-        if (normalMorningActive != LastNormalModeState)
-        {
-            LastNormalModeState = normalMorningActive;
-
-            if (normalMorningActive)
-            {
-                // Buang Wake yang mungkin tertunda sebelum jadwal.
-                PendingWakeReasons.Clear();
-                WakeQuietTicksRemaining = 0;
-
-                // Aktifkan mode normal Automate.
-                AutomatePatcher.SetNormalSchedule(true);
-
-                Monitor.Log(
-                    "06:00 normal schedule started. Automate uses its original countdown; adaptive Wake/Sleep paused.",
-                    LogLevel.Info
-                );
-            }
-            else
-            {
-                // Bersihkan antrean agar tidak ada Wake dari periode pagi.
-                PendingWakeReasons.Clear();
-                WakeQuietTicksRemaining = 0;
-
-                // Kembalikan sistem Adaptive Wake/Sleep.
-                AutomatePatcher.SetNormalSchedule(false);
-
-                Monitor.Log(
-                    $"06:20 normal schedule ended. Adaptive Wake/Sleep resumed. Suppressed events: {SuppressedScheduledWakeEvents}.",
-                    LogLevel.Info
-                );
-
-                SuppressedScheduledWakeEvents = 0;
-            }
-        }
-
-        // Refresh mesin setelah perubahan dunia selesai.
         if (RefreshPending)
         {
             RefreshQuietTicksRemaining--;
@@ -318,11 +387,10 @@ internal sealed class ModEntry : Mod
             }
         }
 
-        // Selama jadwal pagi, jangan jalankan batching Wake.
-        if (normalMorningActive)
+        // Selama AAI OFF, tidak ada pemrosesan antrean Wake.
+        if (IsNormalModeActive)
             return;
 
-        // Gabungkan pemicu Wake yang datang berdekatan.
         if (PendingWakeReasons.Count > 0)
         {
             WakeQuietTicksRemaining--;
@@ -352,20 +420,35 @@ internal sealed class ModEntry : Mod
         if (!Config.Enabled || !Context.IsWorldReady)
             return;
 
-        // Abaikan seluruh pemicu selama 06:00–06:20.
-        if (IsNormalMorningWindow)
+        Chest chest = e.Chest;
+
+        // Filter 1:
+        // Pastikan chest masih terdaftar di lokasi asalnya.
+        if (!e.Location.Objects.TryGetValue(
+            chest.TileLocation,
+            out SObject? placedChest
+        ))
+        {
+            return;
+        }
+
+        // Filter 2:
+        // Pastikan objek di lokasi tersebut benar-benar chest yang sama.
+        if (!ReferenceEquals(placedChest, chest))
+            return;
+
+        // Perubahan isi chest selama AAI OFF tidak memicu Wake.
+        // Penutupan menu akan memberikan Wake tersendiri.
+        if (IsNormalModeActive)
         {
             SuppressedScheduledWakeEvents++;
             return;
         }
 
-        // Abaikan perubahan yang terjadi selama Automate memproses mesin.
+        // Abaikan perubahan yang berasal dari proses Automate.
         if (AutomatePatcher.IsProcessing)
             return;
 
-        Chest chest = e.Chest;
-
-        // Junimo Chest.
         if (string.Equals(
             chest.GlobalInventoryId,
             JunimoChestGlobalInventoryId,
@@ -376,8 +459,6 @@ internal sealed class ModEntry : Mod
             return;
         }
 
-        // SMAPI sudah menyediakan event khusus perubahan isi Chest.
-        // Tidak perlu pemeriksaan location.Objects atau ReferenceEquals.
         ScheduleWake("ChestInventoryChanged");
     }
 
@@ -437,6 +518,7 @@ internal sealed class ModEntry : Mod
         if (disposing)
         {
             Helper.Events.GameLoop.UpdateTicked -= OnUpdateTicked;
+            Helper.Events.Display.MenuChanged -= OnMenuChanged;
 
             foreach (SObject machine in ObservedMachines)
             {
@@ -451,6 +533,9 @@ internal sealed class ModEntry : Mod
             WakeQuietTicksRemaining = 0;
             RefreshQuietTicksRemaining = 0;
             SuppressedScheduledWakeEvents = 0;
+
+            ChestStorageMenuOpen = false;
+            LastNormalModeState = false;
 
             AutomatePatcher.SetNormalSchedule(false);
 
