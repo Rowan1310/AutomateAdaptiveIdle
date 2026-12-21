@@ -16,6 +16,10 @@ internal static class AutomatePatcher
 
     private static int AwakeTicksRemaining;
     private static int WakeGeneration;
+
+    // Generasi Wake terakhir yang sudah mereset countdown.
+    private static int LastAppliedWakeGeneration;
+
     private static bool IsPatched;
 
     public static void Apply(Harmony harmony, IMonitor monitor)
@@ -100,6 +104,7 @@ internal static class AutomatePatcher
 
             Interlocked.Exchange(ref AwakeTicksRemaining, 0);
             Interlocked.Exchange(ref WakeGeneration, 0);
+            Interlocked.Exchange(ref LastAppliedWakeGeneration, 0);
 
             IsPatched = true;
 
@@ -111,7 +116,11 @@ internal static class AutomatePatcher
         catch (Exception ex)
         {
             CountdownField = null;
+
             Interlocked.Exchange(ref AwakeTicksRemaining, 0);
+            Interlocked.Exchange(ref WakeGeneration, 0);
+            Interlocked.Exchange(ref LastAppliedWakeGeneration, 0);
+
             IsPatched = false;
 
             monitor.Log(
@@ -146,14 +155,36 @@ internal static class AutomatePatcher
         out int __state
     )
     {
-        __state = Volatile.Read(ref WakeGeneration);
+        int generation = Volatile.Read(
+            ref WakeGeneration
+        );
+
+        __state = generation;
 
         if (Volatile.Read(ref AwakeTicksRemaining) <= 0)
             return;
 
+        // Countdown hanya direset sekali untuk setiap Wake baru.
+        if (Volatile.Read(
+                ref LastAppliedWakeGeneration
+            ) == generation)
+        {
+            return;
+        }
+
         try
         {
             CountdownField?.SetValue(__instance, 0);
+
+            Volatile.Write(
+                ref LastAppliedWakeGeneration,
+                generation
+            );
+
+            Monitor?.Log(
+                $"Automation countdown reset for Wake generation {generation}.",
+                LogLevel.Trace
+            );
         }
         catch (Exception ex)
         {
@@ -166,8 +197,8 @@ internal static class AutomatePatcher
 
     private static void UpdatePostfix(int __state)
     {
-        // A new Wake during Automate processing refreshes
-        // the active window. Don't consume a tick for it.
+        // Wake baru selama proses Automate:
+        // jangan mengurangi durasi aktif untuk tick ini.
         if (Volatile.Read(ref WakeGeneration) != __state)
             return;
 
