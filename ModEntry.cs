@@ -34,6 +34,7 @@ internal sealed class ModEntry : Mod
     private int RefreshQuietTicksRemaining;
 
     private bool LastGrabberScheduleState;
+    private int SuppressedScheduledWakeEvents;
 
     private static readonly HashSet<string> MonitoredMachineNames =
         new(StringComparer.OrdinalIgnoreCase)
@@ -53,6 +54,10 @@ internal sealed class ModEntry : Mod
             "Dehydrator",
             "Cask"
         };
+
+    private bool IsGrabberScheduleActive =>
+        Game1.timeOfDay >= GrabberStartTime &&
+        Game1.timeOfDay < GrabberEndTime;
 
     public override void Entry(IModHelper helper)
     {
@@ -224,6 +229,14 @@ internal sealed class ModEntry : Mod
         if (!Config.Enabled || !Context.IsWorldReady)
             return;
 
+        // Automate sudah dipaksa aktif selama jadwal AutoGrabber.
+        // Jangan membuat generasi Wake baru dari event lain.
+        if (IsGrabberScheduleActive)
+        {
+            SuppressedScheduledWakeEvents++;
+            return;
+        }
+
         PendingWakeReasons.Add(reason);
         WakeQuietTicksRemaining = EventQuietTicks;
     }
@@ -236,12 +249,7 @@ internal sealed class ModEntry : Mod
         if (!Config.Enabled || !Context.IsWorldReady)
             return;
 
-        // Jadwal khusus Deluxe AutoGrabber.
-        int gameTime = Game1.timeOfDay;
-
-        bool grabberScheduleActive =
-            gameTime >= GrabberStartTime &&
-            gameTime < GrabberEndTime;
+        bool grabberScheduleActive = IsGrabberScheduleActive;
 
         if (grabberScheduleActive != LastGrabberScheduleState)
         {
@@ -251,15 +259,26 @@ internal sealed class ModEntry : Mod
                 grabberScheduleActive
             );
 
-            Monitor.Log(
-                grabberScheduleActive
-                    ? "Grabber schedule started: Automate forced awake."
-                    : "Grabber schedule ended: Adaptive Idle resumed.",
-                LogLevel.Info
-            );
+            if (grabberScheduleActive)
+            {
+                Monitor.Log(
+                    "Grabber schedule started: Automate forced awake; normal wake events suppressed.",
+                    LogLevel.Info
+                );
+            }
+            else
+            {
+                Monitor.Log(
+                    $"Grabber schedule ended: Adaptive Idle resumed. Suppressed wake events: {SuppressedScheduledWakeEvents}.",
+                    LogLevel.Info
+                );
+
+                SuppressedScheduledWakeEvents = 0;
+            }
         }
 
         // Refresh mesin setelah perubahan dunia selesai.
+        // Refresh tidak membangunkan Automate selama jadwal AutoGrabber.
         if (RefreshPending)
         {
             RefreshQuietTicksRemaining--;
@@ -301,13 +320,20 @@ internal sealed class ModEntry : Mod
         if (!Config.Enabled || !Context.IsWorldReady)
             return;
 
+        // Abaikan seluruh perubahan chest selama jadwal AutoGrabber.
+        if (IsGrabberScheduleActive)
+        {
+            SuppressedScheduledWakeEvents++;
+            return;
+        }
+
         // Abaikan perubahan chest akibat proses Automate sendiri.
         if (AutomatePatcher.IsProcessing)
             return;
 
         Chest chest = e.Chest;
 
-        // Junimo Chest tetap menjadi pemicu Wake.
+        // Junimo Chest tetap menjadi pemicu Wake di luar jadwal.
         if (string.Equals(
             chest.GlobalInventoryId,
             JunimoChestGlobalInventoryId,
@@ -400,6 +426,7 @@ internal sealed class ModEntry : Mod
             RefreshPending = false;
             WakeQuietTicksRemaining = 0;
             RefreshQuietTicksRemaining = 0;
+            SuppressedScheduledWakeEvents = 0;
 
             AutomatePatcher.SetScheduledOverride(false);
 
