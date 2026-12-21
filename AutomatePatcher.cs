@@ -1,4 +1,3 @@
-
 using System;
 using System.Diagnostics;
 using System.Reflection;
@@ -19,6 +18,12 @@ internal static class AutomatePatcher
     private static int AwakeTicksRemaining;
     private static int WakeGeneration;
     private static int LastAppliedWakeGeneration;
+
+    // Menandai saat Automate sedang menjalankan MachineGroup.
+    private static int ProcessingDepth;
+
+    internal static bool IsProcessing =>
+        Volatile.Read(ref ProcessingDepth) > 0;
 
     // Diagnostik MachineGroup.Automate.
     private static long DiagnosticGroupCalls;
@@ -57,6 +62,7 @@ internal static class AutomatePatcher
                     "Automate types not found. Patch was not installed.",
                     LogLevel.Warn
                 );
+
                 return;
             }
 
@@ -90,6 +96,7 @@ internal static class AutomatePatcher
                     "Required Automate members not found. Patch was not installed.",
                     LogLevel.Warn
                 );
+
                 return;
             }
 
@@ -131,6 +138,7 @@ internal static class AutomatePatcher
             Interlocked.Exchange(ref AwakeTicksRemaining, 0);
             Interlocked.Exchange(ref WakeGeneration, 0);
             Interlocked.Exchange(ref LastAppliedWakeGeneration, 0);
+            Interlocked.Exchange(ref ProcessingDepth, 0);
 
             ResetDiagnostics();
 
@@ -149,6 +157,7 @@ internal static class AutomatePatcher
             Interlocked.Exchange(ref AwakeTicksRemaining, 0);
             Interlocked.Exchange(ref WakeGeneration, 0);
             Interlocked.Exchange(ref LastAppliedWakeGeneration, 0);
+            Interlocked.Exchange(ref ProcessingDepth, 0);
 
             IsPatched = false;
 
@@ -266,7 +275,7 @@ internal static class AutomatePatcher
     }
 
     // ---------------------------------------------------------
-    // MACHINE GROUP DIAGNOSTICS
+    // MACHINE GROUP PROCESSING + DIAGNOSTICS
     // ---------------------------------------------------------
 
     private static bool MachineGroupPrefix(
@@ -281,6 +290,9 @@ internal static class AutomatePatcher
 
         __state.Enabled = true;
         __state.StartTimestamp = Stopwatch.GetTimestamp();
+
+        // Mulai menandai proses internal Automate.
+        Interlocked.Increment(ref ProcessingDepth);
 
         try
         {
@@ -327,6 +339,22 @@ internal static class AutomatePatcher
                 ref DiagnosticElapsedTimestampTicks,
                 elapsed
             );
+        }
+
+        // Akhiri penandaan proses internal Automate.
+        int depth = Interlocked.Decrement(
+            ref ProcessingDepth
+        );
+
+        if (depth <= 0)
+        {
+            Interlocked.Exchange(
+                ref ProcessingDepth,
+                0
+            );
+
+            // Periksa apakah chest internal grabber sudah kosong.
+            ModEntry.Instance?.OnAutomateProcessingCompleted();
         }
     }
 
