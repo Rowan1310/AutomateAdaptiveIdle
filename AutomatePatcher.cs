@@ -9,7 +9,7 @@ namespace Rowan1310.AutomateAdaptiveIdle;
 
 internal static class AutomatePatcher
 {
-    private const int AwakeDurationTicks = 120;
+    private const int AwakeDurationTicks = 30;
 
     private static IMonitor? Monitor;
     private static FieldInfo? CountdownField;
@@ -166,6 +166,8 @@ internal static class AutomatePatcher
 
     private static void UpdatePostfix(int __state)
     {
+        // A new Wake during Automate processing refreshes
+        // the active window. Don't consume a tick for it.
         if (Volatile.Read(ref WakeGeneration) != __state)
             return;
 
@@ -196,18 +198,8 @@ internal static class AutomatePatcher
 
     private static bool MachineGroupPrefix()
     {
-        bool allowed = Volatile.Read(
+        return Volatile.Read(
             ref AwakeTicksRemaining
         ) > 0;
-
-        if (allowed)
-        {
-            Monitor?.Log(
-                "MACHINE GROUP: Processing allowed.",
-                LogLevel.Trace
-            );
-        }
-
-        return allowed;
     }
 }
