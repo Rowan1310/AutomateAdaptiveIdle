@@ -19,7 +19,10 @@ internal static class AutomatePatcher
     private static int LastAppliedWakeGeneration;
 
     private static int ProcessingDepth;
-    private static int ScheduledOverride;
+
+    // 1 = jadwal pagi: Automate menggunakan alur normal.
+    // 0 = Adaptive Wake/Sleep aktif.
+    private static int NormalScheduleActive;
 
     private static bool IsPatched;
 
@@ -121,7 +124,7 @@ internal static class AutomatePatcher
             Interlocked.Exchange(ref WakeGeneration, 0);
             Interlocked.Exchange(ref LastAppliedWakeGeneration, 0);
             Interlocked.Exchange(ref ProcessingDepth, 0);
-            Interlocked.Exchange(ref ScheduledOverride, 0);
+            Interlocked.Exchange(ref NormalScheduleActive, 0);
 
             IsPatched = true;
 
@@ -136,7 +139,7 @@ internal static class AutomatePatcher
 
             Interlocked.Exchange(ref AwakeTicksRemaining, 0);
             Interlocked.Exchange(ref ProcessingDepth, 0);
-            Interlocked.Exchange(ref ScheduledOverride, 0);
+            Interlocked.Exchange(ref NormalScheduleActive, 0);
 
             IsPatched = false;
 
@@ -150,6 +153,11 @@ internal static class AutomatePatcher
     public static void Wake(string reason)
     {
         if (!IsPatched)
+            return;
+
+        // Perlindungan tambahan:
+        // Wake tidak boleh masuk selama jadwal normal pagi.
+        if (Volatile.Read(ref NormalScheduleActive) == 1)
             return;
 
         int generation = Interlocked.Increment(
@@ -167,31 +175,46 @@ internal static class AutomatePatcher
         );
     }
 
-    internal static void SetScheduledOverride(bool enabled)
+    internal static void SetNormalSchedule(bool enabled)
     {
         if (!IsPatched)
             return;
 
         int value = enabled ? 1 : 0;
+
         int previous = Interlocked.Exchange(
-            ref ScheduledOverride,
+            ref NormalScheduleActive,
             value
         );
 
         if (previous == value)
             return;
 
+        // Jangan membawa sisa Awake dari periode sebelumnya
+        // ke dalam atau keluar jadwal normal pagi.
+        Interlocked.Exchange(
+            ref AwakeTicksRemaining,
+            0
+        );
+
+        // Tandai generasi terakhir sebagai sudah ditangani.
+        // Ini mencegah Wake lama diterapkan kembali.
+        Volatile.Write(
+            ref LastAppliedWakeGeneration,
+            Volatile.Read(ref WakeGeneration)
+        );
+
         if (enabled)
         {
             Monitor?.Log(
-                "Scheduled override enabled.",
+                "Normal schedule enabled. Original Automate countdown is untouched.",
                 LogLevel.Trace
             );
         }
         else
         {
             Monitor?.Log(
-                "Scheduled override disabled.",
+                "Normal schedule disabled. Adaptive Wake/Sleep is active.",
                 LogLevel.Trace
             );
         }
@@ -208,34 +231,35 @@ internal static class AutomatePatcher
 
         __state = generation;
 
-        bool scheduled = Volatile.Read(
-            ref ScheduledOverride
-        ) == 1;
+        // Jadwal pagi:
+        // Jangan menyentuh AutomateCountdown.
+        // Biarkan OnUpdateTicked asli bekerja sepenuhnya.
+        if (Volatile.Read(ref NormalScheduleActive) == 1)
+            return;
 
         bool awake = Volatile.Read(
             ref AwakeTicksRemaining
         ) > 0;
 
-        if (!scheduled && !awake)
+        if (!awake)
             return;
 
-        if (!scheduled &&
-            Volatile.Read(ref LastAppliedWakeGeneration) == generation)
-        {
+        if (Volatile.Read(ref LastAppliedWakeGeneration) == generation)
             return;
-        }
 
         try
         {
-            CountdownField?.SetValue(__instance, 0);
+            // Di luar jadwal pagi, Wake mempercepat satu siklus
+            // Automate dengan mengatur countdown menjadi nol.
+            CountdownField?.SetValue(
+                __instance,
+                0
+            );
 
-            if (!scheduled)
-            {
-                Volatile.Write(
-                    ref LastAppliedWakeGeneration,
-                    generation
-                );
-            }
+            Volatile.Write(
+                ref LastAppliedWakeGeneration,
+                generation
+            );
         }
         catch (Exception ex)
         {
@@ -248,8 +272,8 @@ internal static class AutomatePatcher
 
     private static void UpdatePostfix(int __state)
     {
-        // Jadwal khusus mengambil alih sepenuhnya.
-        if (Volatile.Read(ref ScheduledOverride) == 1)
+        // Jangan menghitung Awake tick selama jadwal normal pagi.
+        if (Volatile.Read(ref NormalScheduleActive) == 1)
             return;
 
         if (Volatile.Read(ref WakeGeneration) != __state)
@@ -284,14 +308,26 @@ internal static class AutomatePatcher
         out bool __state
     )
     {
-        bool allowed =
-            Volatile.Read(ref ScheduledOverride) == 1 ||
+        bool normalSchedule =
+            Volatile.Read(ref NormalScheduleActive) == 1;
+
+        bool awake =
             Volatile.Read(ref AwakeTicksRemaining) > 0;
+
+        // Jadwal normal mengizinkan Automate menjalankan
+        // grup mesin ketika countdown asli mencapai waktunya.
+        //
+        // Di luar jadwal, grup hanya berjalan selama Awake window.
+        bool allowed = normalSchedule || awake;
 
         __state = allowed;
 
         if (allowed)
-            Interlocked.Increment(ref ProcessingDepth);
+        {
+            Interlocked.Increment(
+                ref ProcessingDepth
+            );
+        }
 
         return allowed;
     }
@@ -306,6 +342,11 @@ internal static class AutomatePatcher
         );
 
         if (depth < 0)
-            Interlocked.Exchange(ref ProcessingDepth, 0);
+        {
+            Interlocked.Exchange(
+                ref ProcessingDepth,
+                0
+            );
+        }
     }
 }
