@@ -1,4 +1,3 @@
-
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -38,6 +37,7 @@ internal sealed class ModEntry : Mod
 
     private bool LastNormalModeState;
     private bool ChestStorageMenuOpen;
+    private bool ForcedActivityActive;
 
     private int SuppressedScheduledWakeEvents;
 
@@ -64,7 +64,6 @@ internal sealed class ModEntry : Mod
         Game1.timeOfDay >= NormalModeStartTime &&
         Game1.timeOfDay < AdaptiveModeStartTime;
 
-    // AAI OFF jika jadwal pagi aktif ATAU menu penyimpanan terbuka.
     private bool IsNormalModeActive =>
         IsNormalMorningWindow || ChestStorageMenuOpen;
 
@@ -127,13 +126,15 @@ internal sealed class ModEntry : Mod
 
         LastNormalModeState = IsNormalModeActive;
 
+        UpdateForcedActivityState();
+
         AutomatePatcher.SetNormalSchedule(
             LastNormalModeState
         );
 
         RefreshMachineSubscriptions();
 
-        if (!LastNormalModeState)
+        if (!LastNormalModeState && !ForcedActivityActive)
             ScheduleWake("SaveLoaded");
     }
 
@@ -148,8 +149,6 @@ internal sealed class ModEntry : Mod
         ScheduleWorldRefresh("DayStarted");
     }
 
-    // Hanya ItemGrabMenu dengan context berupa Chest.
-    // Treasure chest memancing dan menu AutoGrabber tidak ikut.
     private static bool IsStorageChestMenu(object? menu)
     {
         return menu is ItemGrabMenu itemMenu
@@ -300,7 +299,9 @@ internal sealed class ModEntry : Mod
         if (!Config.Enabled || !Context.IsWorldReady)
             return;
 
-        // Jangan antrekan Wake selama AAI OFF.
+        if (ForcedActivityActive)
+            return;
+
         if (IsNormalModeActive)
         {
             SuppressedScheduledWakeEvents++;
@@ -311,8 +312,42 @@ internal sealed class ModEntry : Mod
         WakeQuietTicksRemaining = EventQuietTicks;
     }
 
-    // Mengelola satu sumber status AAI OFF:
-    // jadwal pagi atau menu penyimpanan.
+    // Deteksi cutscene dan minigame.
+    private void UpdateForcedActivityState()
+    {
+        bool forcedSleep =
+            Game1.eventUp ||
+            Game1.CurrentEvent != null ||
+            Game1.currentMinigame != null;
+
+        if (forcedSleep == ForcedActivityActive)
+            return;
+
+        ForcedActivityActive = forcedSleep;
+
+        if (forcedSleep)
+        {
+            PendingWakeReasons.Clear();
+            WakeQuietTicksRemaining = 0;
+
+            AutomatePatcher.SetForcedSleep(true);
+
+            Monitor.Log(
+                "FORCED SLEEP: cutscene or minigame started. Automate update and machine processing are paused.",
+                LogLevel.Info
+            );
+        }
+        else
+        {
+            AutomatePatcher.SetForcedSleep(false);
+
+            Monitor.Log(
+                "FORCED SLEEP ended: AAI resumed. No automatic Wake was issued.",
+                LogLevel.Info
+            );
+        }
+    }
+
     private void SyncNormalModeState(string wakeReason)
     {
         bool normalModeActive = IsNormalModeActive;
@@ -341,7 +376,6 @@ internal sealed class ModEntry : Mod
             return;
         }
 
-        // AAI ON kembali.
         AutomatePatcher.SetNormalSchedule(false);
 
         Monitor.Log(
@@ -349,7 +383,6 @@ internal sealed class ModEntry : Mod
             LogLevel.Info
         );
 
-        // Wake langsung, tidak menunggu antrean 2 tick.
         AutomatePatcher.Wake(wakeReason);
 
         if (wakeReason == "MorningScheduleEnded")
@@ -371,7 +404,8 @@ internal sealed class ModEntry : Mod
         if (!Config.Enabled || !Context.IsWorldReady)
             return;
 
-        // Menangani pergantian 06:00 dan 06:20.
+        UpdateForcedActivityState();
+
         SyncNormalModeState("MorningScheduleEnded");
 
         if (RefreshPending)
@@ -387,8 +421,7 @@ internal sealed class ModEntry : Mod
             }
         }
 
-        // Selama AAI OFF, tidak ada pemrosesan antrean Wake.
-        if (IsNormalModeActive)
+        if (IsNormalModeActive || ForcedActivityActive)
             return;
 
         if (PendingWakeReasons.Count > 0)
@@ -422,8 +455,6 @@ internal sealed class ModEntry : Mod
 
         Chest chest = e.Chest;
 
-        // Filter 1:
-        // Pastikan chest masih terdaftar di lokasi asalnya.
         if (!e.Location.Objects.TryGetValue(
             chest.TileLocation,
             out SObject? placedChest
@@ -432,20 +463,15 @@ internal sealed class ModEntry : Mod
             return;
         }
 
-        // Filter 2:
-        // Pastikan objek di lokasi tersebut benar-benar chest yang sama.
         if (!ReferenceEquals(placedChest, chest))
             return;
 
-        // Perubahan isi chest selama AAI OFF tidak memicu Wake.
-        // Penutupan menu akan memberikan Wake tersendiri.
         if (IsNormalModeActive)
         {
             SuppressedScheduledWakeEvents++;
             return;
         }
 
-        // Abaikan perubahan yang berasal dari proses Automate.
         if (AutomatePatcher.IsProcessing)
             return;
 
@@ -536,7 +562,9 @@ internal sealed class ModEntry : Mod
 
             ChestStorageMenuOpen = false;
             LastNormalModeState = false;
+            ForcedActivityActive = false;
 
+            AutomatePatcher.SetForcedSleep(false);
             AutomatePatcher.SetNormalSchedule(false);
 
             HarmonyInstance?.UnpatchAll(
