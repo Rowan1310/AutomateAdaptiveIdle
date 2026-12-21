@@ -1,5 +1,5 @@
+
 using System;
-using System.Diagnostics;
 using System.Reflection;
 using System.Threading;
 using HarmonyLib;
@@ -13,33 +13,23 @@ internal static class AutomatePatcher
 
     private static IMonitor? Monitor;
     private static FieldInfo? CountdownField;
-    private static PropertyInfo? MachinesProperty;
 
     private static int AwakeTicksRemaining;
     private static int WakeGeneration;
     private static int LastAppliedWakeGeneration;
 
-    // Menandai saat Automate sedang menjalankan MachineGroup.
     private static int ProcessingDepth;
+    private static int ScheduledOverride;
+
+    private static bool IsPatched;
 
     internal static bool IsProcessing =>
         Volatile.Read(ref ProcessingDepth) > 0;
 
-    // Diagnostik MachineGroup.Automate.
-    private static long DiagnosticGroupCalls;
-    private static long DiagnosticMachineCount;
-    private static long DiagnosticElapsedTimestampTicks;
-    private static int DiagnosticLargestGroup;
-
-    private static bool IsPatched;
-
-    private struct GroupDiagnosticState
-    {
-        public bool Enabled;
-        public long StartTimestamp;
-    }
-
-    public static void Apply(Harmony harmony, IMonitor monitor)
+    public static void Apply(
+        Harmony harmony,
+        IMonitor monitor
+    )
     {
         if (IsPatched)
             return;
@@ -81,19 +71,12 @@ internal static class AutomatePatcher
                 "AutomateCountdown"
             );
 
-            PropertyInfo? machinesProperty =
-                machineGroupType.GetProperty(
-                    "Machines",
-                    BindingFlags.Instance | BindingFlags.Public
-                );
-
             if (updateMethod == null ||
                 groupMethod == null ||
-                countdownField == null ||
-                machinesProperty == null)
+                countdownField == null)
             {
                 monitor.Log(
-                    "Required Automate members not found. Patch was not installed.",
+                    "Required Automate members not found.",
                     LogLevel.Warn
                 );
 
@@ -133,31 +116,27 @@ internal static class AutomatePatcher
             );
 
             CountdownField = countdownField;
-            MachinesProperty = machinesProperty;
 
             Interlocked.Exchange(ref AwakeTicksRemaining, 0);
             Interlocked.Exchange(ref WakeGeneration, 0);
             Interlocked.Exchange(ref LastAppliedWakeGeneration, 0);
             Interlocked.Exchange(ref ProcessingDepth, 0);
-
-            ResetDiagnostics();
+            Interlocked.Exchange(ref ScheduledOverride, 0);
 
             IsPatched = true;
 
             monitor.Log(
-                $"Adaptive event-driven patch installed. Awake window: {AwakeDurationTicks} ticks. MachineGroup diagnostics enabled.",
+                $"Adaptive event-driven patch installed. Awake window: {AwakeDurationTicks} ticks.",
                 LogLevel.Info
             );
         }
         catch (Exception ex)
         {
             CountdownField = null;
-            MachinesProperty = null;
 
             Interlocked.Exchange(ref AwakeTicksRemaining, 0);
-            Interlocked.Exchange(ref WakeGeneration, 0);
-            Interlocked.Exchange(ref LastAppliedWakeGeneration, 0);
             Interlocked.Exchange(ref ProcessingDepth, 0);
+            Interlocked.Exchange(ref ScheduledOverride, 0);
 
             IsPatched = false;
 
@@ -182,20 +161,40 @@ internal static class AutomatePatcher
             AwakeDurationTicks
         );
 
-        ResetDiagnostics();
-
         Monitor?.Log(
             $"WAKE: {reason}. Generation: {generation}. Active window: {AwakeDurationTicks} ticks.",
             LogLevel.Trace
         );
     }
 
-    private static void ResetDiagnostics()
+    internal static void SetScheduledOverride(bool enabled)
     {
-        Interlocked.Exchange(ref DiagnosticGroupCalls, 0);
-        Interlocked.Exchange(ref DiagnosticMachineCount, 0);
-        Interlocked.Exchange(ref DiagnosticElapsedTimestampTicks, 0);
-        Interlocked.Exchange(ref DiagnosticLargestGroup, 0);
+        if (!IsPatched)
+            return;
+
+        int value = enabled ? 1 : 0;
+        int previous = Interlocked.Exchange(
+            ref ScheduledOverride,
+            value
+        );
+
+        if (previous == value)
+            return;
+
+        if (enabled)
+        {
+            Monitor?.Log(
+                "Scheduled override enabled.",
+                LogLevel.Trace
+            );
+        }
+        else
+        {
+            Monitor?.Log(
+                "Scheduled override disabled.",
+                LogLevel.Trace
+            );
+        }
     }
 
     private static void UpdatePrefix(
@@ -209,12 +208,19 @@ internal static class AutomatePatcher
 
         __state = generation;
 
-        if (Volatile.Read(ref AwakeTicksRemaining) <= 0)
+        bool scheduled = Volatile.Read(
+            ref ScheduledOverride
+        ) == 1;
+
+        bool awake = Volatile.Read(
+            ref AwakeTicksRemaining
+        ) > 0;
+
+        if (!scheduled && !awake)
             return;
 
-        if (Volatile.Read(
-                ref LastAppliedWakeGeneration
-            ) == generation)
+        if (!scheduled &&
+            Volatile.Read(ref LastAppliedWakeGeneration) == generation)
         {
             return;
         }
@@ -223,15 +229,13 @@ internal static class AutomatePatcher
         {
             CountdownField?.SetValue(__instance, 0);
 
-            Volatile.Write(
-                ref LastAppliedWakeGeneration,
-                generation
-            );
-
-            Monitor?.Log(
-                $"Automation countdown reset for Wake generation {generation}.",
-                LogLevel.Trace
-            );
+            if (!scheduled)
+            {
+                Volatile.Write(
+                    ref LastAppliedWakeGeneration,
+                    generation
+                );
+            }
         }
         catch (Exception ex)
         {
@@ -244,6 +248,10 @@ internal static class AutomatePatcher
 
     private static void UpdatePostfix(int __state)
     {
+        // Jadwal khusus mengambil alih sepenuhnya.
+        if (Volatile.Read(ref ScheduledOverride) == 1)
+            return;
+
         if (Volatile.Read(ref WakeGeneration) != __state)
             return;
 
@@ -265,8 +273,6 @@ internal static class AutomatePatcher
                 0
             );
 
-            LogDiagnosticSummary();
-
             Monitor?.Log(
                 "SLEEP: Automate active window expired.",
                 LogLevel.Trace
@@ -274,146 +280,32 @@ internal static class AutomatePatcher
         }
     }
 
-    // ---------------------------------------------------------
-    // MACHINE GROUP PROCESSING + DIAGNOSTICS
-    // ---------------------------------------------------------
-
     private static bool MachineGroupPrefix(
-        object __instance,
-        out GroupDiagnosticState __state
+        out bool __state
     )
     {
-        __state = default;
+        bool allowed =
+            Volatile.Read(ref ScheduledOverride) == 1 ||
+            Volatile.Read(ref AwakeTicksRemaining) > 0;
 
-        if (Volatile.Read(ref AwakeTicksRemaining) <= 0)
-            return false;
+        __state = allowed;
 
-        __state.Enabled = true;
-        __state.StartTimestamp = Stopwatch.GetTimestamp();
+        if (allowed)
+            Interlocked.Increment(ref ProcessingDepth);
 
-        // Mulai menandai proses internal Automate.
-        Interlocked.Increment(ref ProcessingDepth);
-
-        try
-        {
-            int machineCount = 0;
-
-            if (MachinesProperty?.GetValue(__instance) is Array machines)
-                machineCount = machines.Length;
-
-            Interlocked.Increment(
-                ref DiagnosticGroupCalls
-            );
-
-            Interlocked.Add(
-                ref DiagnosticMachineCount,
-                machineCount
-            );
-
-            UpdateLargestGroup(machineCount);
-        }
-        catch (Exception ex)
-        {
-            Monitor?.Log(
-                $"MachineGroup diagnostic count failed: {ex.Message}",
-                LogLevel.Trace
-            );
-        }
-
-        return true;
+        return allowed;
     }
 
-    private static void MachineGroupPostfix(
-        GroupDiagnosticState __state
-    )
+    private static void MachineGroupPostfix(bool __state)
     {
-        if (!__state.Enabled)
+        if (!__state)
             return;
 
-        long elapsed = Stopwatch.GetTimestamp()
-            - __state.StartTimestamp;
-
-        if (elapsed > 0)
-        {
-            Interlocked.Add(
-                ref DiagnosticElapsedTimestampTicks,
-                elapsed
-            );
-        }
-
-        // Akhiri penandaan proses internal Automate.
         int depth = Interlocked.Decrement(
             ref ProcessingDepth
         );
 
-        if (depth <= 0)
-        {
-            Interlocked.Exchange(
-                ref ProcessingDepth,
-                0
-            );
-
-            // Periksa apakah chest internal grabber sudah kosong.
-            ModEntry.Instance?.OnAutomateProcessingCompleted();
-        }
-    }
-
-    private static void UpdateLargestGroup(int count)
-    {
-        int current;
-
-        do
-        {
-            current = Volatile.Read(
-                ref DiagnosticLargestGroup
-            );
-
-            if (count <= current)
-                return;
-
-        } while (
-            Interlocked.CompareExchange(
-                ref DiagnosticLargestGroup,
-                count,
-                current
-            ) != current
-        );
-    }
-
-    private static void LogDiagnosticSummary()
-    {
-        long groups = Interlocked.Read(
-            ref DiagnosticGroupCalls
-        );
-
-        long machines = Interlocked.Read(
-            ref DiagnosticMachineCount
-        );
-
-        long elapsedTicks = Interlocked.Read(
-            ref DiagnosticElapsedTimestampTicks
-        );
-
-        int largestGroup = Volatile.Read(
-            ref DiagnosticLargestGroup
-        );
-
-        double totalMilliseconds =
-            elapsedTicks * 1000.0 / Stopwatch.Frequency;
-
-        double averageMilliseconds =
-            groups > 0
-                ? totalMilliseconds / groups
-                : 0;
-
-        Monitor?.Log(
-            $"AUTOMATE DIAGNOSTICS: " +
-            $"Group calls={groups}, " +
-            $"Machine entries={machines}, " +
-            $"Largest group={largestGroup}, " +
-            $"Total processing={totalMilliseconds:F2} ms, " +
-            $"Average/group={averageMilliseconds:F2} ms.",
-            LogLevel.Trace
-        );
+        if (depth < 0)
+            Interlocked.Exchange(ref ProcessingDepth, 0);
     }
 }
