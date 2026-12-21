@@ -16,8 +16,11 @@ namespace Rowan1310.AutomateAdaptiveIdle;
 internal sealed class ModEntry : Mod
 {
     private const int EventQuietTicks = 2;
-    private const int GrabberStartTime = 600;
-    private const int GrabberEndTime = 620;
+
+    // 06:00 sampai sebelum 06:20 = Automate berjalan normal.
+    private const int NormalModeStartTime = 600;
+    private const int AdaptiveModeStartTime = 620;
+
     private const string JunimoChestGlobalInventoryId = "JunimoChests";
 
     internal static ModEntry Instance { get; private set; } = null!;
@@ -26,14 +29,16 @@ internal sealed class ModEntry : Mod
     private Harmony? HarmonyInstance;
 
     private readonly HashSet<SObject> ObservedMachines = new();
+
     private readonly HashSet<string> PendingWakeReasons =
         new(StringComparer.Ordinal);
 
     private int WakeQuietTicksRemaining;
+
     private bool RefreshPending;
     private int RefreshQuietTicksRemaining;
 
-    private bool LastGrabberScheduleState;
+    private bool LastNormalModeState;
     private int SuppressedScheduledWakeEvents;
 
     private static readonly HashSet<string> MonitoredMachineNames =
@@ -55,9 +60,9 @@ internal sealed class ModEntry : Mod
             "Cask"
         };
 
-    private bool IsGrabberScheduleActive =>
-        Game1.timeOfDay >= GrabberStartTime &&
-        Game1.timeOfDay < GrabberEndTime;
+    private bool IsNormalMorningWindow =>
+        Game1.timeOfDay >= NormalModeStartTime &&
+        Game1.timeOfDay < AdaptiveModeStartTime;
 
     public override void Entry(IModHelper helper)
     {
@@ -89,11 +94,18 @@ internal sealed class ModEntry : Mod
     {
         if (!Config.Enabled)
         {
-            Monitor.Log("Adaptive idle disabled.", LogLevel.Info);
+            Monitor.Log(
+                "Adaptive idle disabled.",
+                LogLevel.Info
+            );
+
             return;
         }
 
-        AutomatePatcher.Apply(HarmonyInstance!, Monitor);
+        AutomatePatcher.Apply(
+            HarmonyInstance!,
+            Monitor
+        );
     }
 
     private void OnSaveLoaded(
@@ -206,6 +218,9 @@ internal sealed class ModEntry : Mod
             if (changedObject is not SObject obj)
                 continue;
 
+            // AutoGrabber bukan Chest dan bukan mesin dalam daftar ini.
+            // Peti internal AutoGrabber juga bukan objek yang ditempatkan
+            // langsung di location.Objects.
             if (IsMonitoredMachine(obj) || obj is Chest)
                 return true;
         }
@@ -218,9 +233,11 @@ internal sealed class ModEntry : Mod
         if (!Config.Enabled || !Context.IsWorldReady)
             return;
 
+        // Refresh daftar mesin tetap diperbolehkan kapan saja.
         RefreshPending = true;
         RefreshQuietTicksRemaining = EventQuietTicks;
 
+        // Wake akan otomatis diabaikan selama jadwal normal pagi.
         ScheduleWake(reason);
     }
 
@@ -229,9 +246,8 @@ internal sealed class ModEntry : Mod
         if (!Config.Enabled || !Context.IsWorldReady)
             return;
 
-        // Automate sudah dipaksa aktif selama jadwal AutoGrabber.
-        // Jangan membuat generasi Wake baru dari event lain.
-        if (IsGrabberScheduleActive)
+        // Tidak ada Wake selama 06:00–06:20.
+        if (IsNormalMorningWindow)
         {
             SuppressedScheduledWakeEvents++;
             return;
@@ -249,27 +265,38 @@ internal sealed class ModEntry : Mod
         if (!Config.Enabled || !Context.IsWorldReady)
             return;
 
-        bool grabberScheduleActive = IsGrabberScheduleActive;
+        bool normalMorningActive = IsNormalMorningWindow;
 
-        if (grabberScheduleActive != LastGrabberScheduleState)
+        // Deteksi masuk atau keluar jadwal pagi.
+        if (normalMorningActive != LastNormalModeState)
         {
-            LastGrabberScheduleState = grabberScheduleActive;
+            LastNormalModeState = normalMorningActive;
 
-            AutomatePatcher.SetScheduledOverride(
-                grabberScheduleActive
-            );
-
-            if (grabberScheduleActive)
+            if (normalMorningActive)
             {
+                // Buang Wake yang mungkin tertunda sebelum jadwal.
+                PendingWakeReasons.Clear();
+                WakeQuietTicksRemaining = 0;
+
+                // Aktifkan mode normal Automate.
+                AutomatePatcher.SetNormalSchedule(true);
+
                 Monitor.Log(
-                    "Grabber schedule started: Automate forced awake; normal wake events suppressed.",
+                    "06:00 normal schedule started. Automate uses its original countdown; adaptive Wake/Sleep paused.",
                     LogLevel.Info
                 );
             }
             else
             {
+                // Bersihkan antrean agar tidak ada Wake dari periode pagi.
+                PendingWakeReasons.Clear();
+                WakeQuietTicksRemaining = 0;
+
+                // Kembalikan sistem Adaptive Wake/Sleep.
+                AutomatePatcher.SetNormalSchedule(false);
+
                 Monitor.Log(
-                    $"Grabber schedule ended: Adaptive Idle resumed. Suppressed wake events: {SuppressedScheduledWakeEvents}.",
+                    $"06:20 normal schedule ended. Adaptive Wake/Sleep resumed. Suppressed events: {SuppressedScheduledWakeEvents}.",
                     LogLevel.Info
                 );
 
@@ -278,7 +305,6 @@ internal sealed class ModEntry : Mod
         }
 
         // Refresh mesin setelah perubahan dunia selesai.
-        // Refresh tidak membangunkan Automate selama jadwal AutoGrabber.
         if (RefreshPending)
         {
             RefreshQuietTicksRemaining--;
@@ -292,7 +318,11 @@ internal sealed class ModEntry : Mod
             }
         }
 
-        // Gabungkan beberapa pemicu Wake yang berdekatan.
+        // Selama jadwal pagi, jangan jalankan batching Wake.
+        if (normalMorningActive)
+            return;
+
+        // Gabungkan pemicu Wake yang datang berdekatan.
         if (PendingWakeReasons.Count > 0)
         {
             WakeQuietTicksRemaining--;
@@ -307,7 +337,9 @@ internal sealed class ModEntry : Mod
                 PendingWakeReasons.Clear();
                 WakeQuietTicksRemaining = 0;
 
-                AutomatePatcher.Wake($"Batched[{reasons}]");
+                AutomatePatcher.Wake(
+                    $"Batched[{reasons}]"
+                );
             }
         }
     }
@@ -320,20 +352,20 @@ internal sealed class ModEntry : Mod
         if (!Config.Enabled || !Context.IsWorldReady)
             return;
 
-        // Abaikan seluruh perubahan chest selama jadwal AutoGrabber.
-        if (IsGrabberScheduleActive)
+        // Tidak ada pemicu chest selama jadwal pagi.
+        if (IsNormalMorningWindow)
         {
             SuppressedScheduledWakeEvents++;
             return;
         }
 
-        // Abaikan perubahan chest akibat proses Automate sendiri.
+        // Abaikan perubahan yang berasal dari proses Automate sendiri.
         if (AutomatePatcher.IsProcessing)
             return;
 
         Chest chest = e.Chest;
 
-        // Junimo Chest tetap menjadi pemicu Wake di luar jadwal.
+        // Junimo Chest tetap menjadi pemicu di luar jadwal pagi.
         if (string.Equals(
             chest.GlobalInventoryId,
             JunimoChestGlobalInventoryId,
@@ -344,7 +376,10 @@ internal sealed class ModEntry : Mod
             return;
         }
 
-        // Abaikan chest sementara seperti fishing treasure chest.
+        // Hanya chest yang benar-benar ditempatkan di lokasi
+        // yang boleh menjadi pemicu.
+        //
+        // Ini juga mengecualikan chest internal AutoGrabber.
         if (!e.Location.Objects.TryGetValue(
                 chest.TileLocation,
                 out SObject placedChest
@@ -428,9 +463,11 @@ internal sealed class ModEntry : Mod
             RefreshQuietTicksRemaining = 0;
             SuppressedScheduledWakeEvents = 0;
 
-            AutomatePatcher.SetScheduledOverride(false);
+            AutomatePatcher.SetNormalSchedule(false);
 
-            HarmonyInstance?.UnpatchAll(ModManifest.UniqueID);
+            HarmonyInstance?.UnpatchAll(
+                ModManifest.UniqueID
+            );
         }
 
         base.Dispose(disposing);
