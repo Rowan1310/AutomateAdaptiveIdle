@@ -13,7 +13,6 @@ namespace Rowan1310.AutomateAdaptiveIdle;
 
 internal sealed class ModEntry : Mod
 {
-    private const long InventoryWakeDebounceMs = 500;
     private const string JunimoChestGlobalInventoryId = "JunimoChests";
     private const string DeluxeGrabberFixUniqueId = "Rafia.DeluxeGrabberFix";
 
@@ -25,8 +24,6 @@ internal sealed class ModEntry : Mod
     private IDeluxeGrabberFixApi? DeluxeGrabberFixApi;
 
     private readonly HashSet<SObject> ObservedMachines = new();
-
-    private long LastInventoryWakeTickMs;
 
     private static readonly HashSet<string> MonitoredMachineNames =
         new(StringComparer.OrdinalIgnoreCase)
@@ -64,8 +61,11 @@ internal sealed class ModEntry : Mod
         helper.Events.World.TerrainFeatureListChanged += OnWorldChanged;
         helper.Events.World.LargeTerrainFeatureListChanged += OnWorldChanged;
 
+        // Chest changes remain a Wake trigger.
+        // This includes ordinary chests and Junimo Chests.
         helper.Events.World.ChestInventoryChanged += OnChestInventoryChanged;
-        helper.Events.Player.InventoryChanged += OnInventoryChanged;
+
+        // Player.InventoryChanged is intentionally not subscribed.
         helper.Events.Display.MenuChanged += OnMenuChanged;
 
         Monitor.Log("Automate Adaptive Idle initialized.", LogLevel.Info);
@@ -159,6 +159,9 @@ internal sealed class ModEntry : Mod
         ChestInventoryChangedEventArgs e
     )
     {
+        if (!Config.Enabled || !Context.IsWorldReady)
+            return;
+
         if (string.Equals(
             e.Chest.GlobalInventoryId,
             JunimoChestGlobalInventoryId,
@@ -166,7 +169,7 @@ internal sealed class ModEntry : Mod
         ))
         {
             Monitor.Log(
-                $"JUNIMO CHEST EVENT RECEIVED. Location: {e.Location.Name}",
+                $"JUNIMO CHEST CHANGE: {e.Location.Name}",
                 LogLevel.Trace
             );
 
@@ -175,30 +178,11 @@ internal sealed class ModEntry : Mod
         }
 
         Monitor.Log(
-            $"CHEST EVENT RECEIVED. Location: {e.Location.Name}",
+            $"CHEST CHANGE: {e.Location.Name}",
             LogLevel.Trace
         );
 
         AutomatePatcher.Wake("ChestInventoryChanged");
-    }
-
-    private void OnInventoryChanged(
-        object? sender,
-        InventoryChangedEventArgs e
-    )
-    {
-        if (!Context.IsWorldReady || !e.IsLocalPlayer)
-            return;
-
-        long nowMs = Environment.TickCount64;
-
-        if (nowMs - LastInventoryWakeTickMs <
-            InventoryWakeDebounceMs)
-            return;
-
-        LastInventoryWakeTickMs = nowMs;
-
-        AutomatePatcher.Wake("PlayerInventoryChanged");
     }
 
     private void OnMenuChanged(
