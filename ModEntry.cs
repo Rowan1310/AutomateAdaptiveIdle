@@ -352,20 +352,20 @@ internal sealed class ModEntry : Mod
         if (!Config.Enabled || !Context.IsWorldReady)
             return;
 
-        // Tidak ada pemicu Wake selama jadwal normal 06:00–06:20.
+        // Abaikan seluruh pemicu selama 06:00–06:20.
         if (IsNormalMorningWindow)
         {
             SuppressedScheduledWakeEvents++;
             return;
         }
 
-        // Abaikan perubahan inventory yang berasal dari proses Automate.
+        // Abaikan perubahan yang terjadi selama Automate memproses mesin.
         if (AutomatePatcher.IsProcessing)
             return;
 
         Chest chest = e.Chest;
 
-        // Junimo Chest tetap menjadi pemicu Wake.
+        // Junimo Chest.
         if (string.Equals(
             chest.GlobalInventoryId,
             JunimoChestGlobalInventoryId,
@@ -376,23 +376,8 @@ internal sealed class ModEntry : Mod
             return;
         }
 
-        // Pastikan tile sumber event benar-benar ditempati Chest.
-        // Tidak menggunakan ReferenceEquals karena referensi objek
-        // dari event tidak selalu harus identik dengan objek di map.
-        //
-        // Chest internal AutoGrabber tidak ditempatkan langsung
-        // sebagai objek Chest di location.Objects, sehingga diabaikan.
-        if (!e.Location.Objects.TryGetValue(
-                chest.TileLocation,
-                out SObject placedObject
-            ))
-        {
-            return;
-        }
-
-        if (placedObject is not Chest)
-            return;
-
+        // SMAPI sudah menyediakan event khusus perubahan isi Chest.
+        // Tidak perlu pemeriksaan location.Objects atau ReferenceEquals.
         ScheduleWake("ChestInventoryChanged");
     }
 
