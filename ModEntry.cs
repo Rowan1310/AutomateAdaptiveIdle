@@ -8,7 +8,6 @@ using Netcode;
 using StardewModdingAPI;
 using StardewModdingAPI.Events;
 using StardewValley;
-using StardewValley.Menus;
 using SObject = StardewValley.Object;
 
 namespace Rowan1310.AutomateAdaptiveIdle;
@@ -17,23 +16,19 @@ internal sealed class ModEntry : Mod
 {
     private const string JunimoChestGlobalInventoryId = "JunimoChests";
     private const string DeluxeGrabberFixUniqueId = "Rafia.DeluxeGrabberFix";
-
     private const int EventQuietTicks = 2;
 
     internal static ModEntry Instance { get; private set; } = null!;
-
     internal Config Config { get; private set; } = new();
 
     private Harmony? HarmonyInstance;
     private IDeluxeGrabberFixApi? DeluxeGrabberFixApi;
 
     private readonly HashSet<SObject> ObservedMachines = new();
-
     private readonly HashSet<string> PendingWakeReasons =
         new(StringComparer.Ordinal);
 
     private int WakeQuietTicksRemaining;
-
     private bool RefreshPending;
     private int RefreshQuietTicksRemaining;
 
@@ -60,7 +55,6 @@ internal sealed class ModEntry : Mod
     {
         Instance = this;
         Config = helper.ReadConfig<Config>();
-
         HarmonyInstance = new Harmony(ModManifest.UniqueID);
 
         helper.Events.GameLoop.GameLaunched += OnGameLaunched;
@@ -68,17 +62,12 @@ internal sealed class ModEntry : Mod
         helper.Events.GameLoop.DayStarted += OnDayStarted;
         helper.Events.GameLoop.UpdateTicked += OnUpdateTicked;
 
-        // Only relevant structural world changes are monitored.
         helper.Events.World.ObjectListChanged += OnObjectListChanged;
         helper.Events.World.BuildingListChanged += OnBuildingListChanged;
         helper.Events.World.LocationListChanged += OnLocationListChanged;
 
-        // Chest changes remain Wake triggers.
-        // Includes ordinary chests and Junimo Chests.
+        // Hanya peti dunia dan Junimo Chest yang boleh memicu Wake.
         helper.Events.World.ChestInventoryChanged += OnChestInventoryChanged;
-
-        // Player.InventoryChanged is intentionally not subscribed.
-        helper.Events.Display.MenuChanged += OnMenuChanged;
 
         Monitor.Log(
             "Automate Adaptive Idle initialized.",
@@ -93,10 +82,7 @@ internal sealed class ModEntry : Mod
     {
         if (!Config.Enabled)
         {
-            Monitor.Log(
-                "Adaptive idle disabled.",
-                LogLevel.Info
-            );
+            Monitor.Log("Adaptive idle disabled.", LogLevel.Info);
             return;
         }
 
@@ -133,7 +119,6 @@ internal sealed class ModEntry : Mod
         catch (Exception ex)
         {
             DeluxeGrabberFixApi = null;
-
             Monitor.Log(
                 $"Could not connect to DeluxeGrabberFix API. {ex}",
                 LogLevel.Warn
@@ -160,9 +145,7 @@ internal sealed class ModEntry : Mod
         if (!Config.Enabled)
             return;
 
-        // Initial scan is needed once after loading a save.
         RefreshMachineSubscriptions();
-
         ScheduleWake("SaveLoaded");
     }
 
@@ -189,8 +172,6 @@ internal sealed class ModEntry : Mod
         if (!Config.Enabled || !Context.IsWorldReady)
             return;
 
-        // Ignore unrelated objects such as fishing-related
-        // objects or monster drops.
         if (!ContainsRelevantObjectChange(e))
             return;
 
@@ -243,8 +224,6 @@ internal sealed class ModEntry : Mod
         }
         catch
         {
-            // If the event data cannot be inspected safely,
-            // ignore it rather than performing a full world scan.
             return false;
         }
     }
@@ -261,8 +240,6 @@ internal sealed class ModEntry : Mod
 
             object? changedObject = entry;
 
-            // ObjectListChanged commonly exposes dictionary
-            // entries containing position + object.
             PropertyInfo? valueProperty = entry.GetType().GetProperty(
                 "Value",
                 BindingFlags.Instance | BindingFlags.Public
@@ -295,7 +272,6 @@ internal sealed class ModEntry : Mod
 
         RefreshPending = true;
         RefreshQuietTicksRemaining = EventQuietTicks;
-
         ScheduleWake(reason);
     }
 
@@ -305,8 +281,6 @@ internal sealed class ModEntry : Mod
             return;
 
         PendingWakeReasons.Add(reason);
-
-        // Reset the quiet window whenever another event arrives.
         WakeQuietTicksRemaining = EventQuietTicks;
     }
 
@@ -318,8 +292,6 @@ internal sealed class ModEntry : Mod
         if (!Config.Enabled || !Context.IsWorldReady)
             return;
 
-        // Refresh subscriptions once after a burst of
-        // relevant structural changes.
         if (RefreshPending)
         {
             RefreshQuietTicksRemaining--;
@@ -328,12 +300,10 @@ internal sealed class ModEntry : Mod
             {
                 RefreshPending = false;
                 RefreshQuietTicksRemaining = 0;
-
                 RefreshMachineSubscriptions();
             }
         }
 
-        // Combine multiple Wake events into one call.
         if (PendingWakeReasons.Count > 0)
         {
             WakeQuietTicksRemaining--;
@@ -348,9 +318,7 @@ internal sealed class ModEntry : Mod
                 PendingWakeReasons.Clear();
                 WakeQuietTicksRemaining = 0;
 
-                AutomatePatcher.Wake(
-                    $"Batched[{reasons}]"
-                );
+                AutomatePatcher.Wake($"Batched[{reasons}]");
             }
         }
     }
@@ -367,6 +335,7 @@ internal sealed class ModEntry : Mod
         if (!Config.Enabled || !Context.IsWorldReady)
             return;
 
+        // Junimo Chest tetap menjadi pemicu Wake.
         if (string.Equals(
             e.Chest.GlobalInventoryId,
             JunimoChestGlobalInventoryId,
@@ -377,21 +346,23 @@ internal sealed class ModEntry : Mod
             return;
         }
 
+        // Fishing Treasure Chest dapat memakai Chest sementara
+        // sebagai inventori ItemGrabMenu. Peti sementara ini
+        // tidak terdaftar sebagai objek peti di lokasi dunia.
+        if (!e.Location.Objects.TryGetValue(
+                e.Chest.TileLocation,
+                out SObject placedChest
+            )
+            || !ReferenceEquals(placedChest, e.Chest))
+        {
+            Monitor.Log(
+                "Ignored inventory change from a temporary or non-placed chest.",
+                LogLevel.Trace
+            );
+            return;
+        }
+
         ScheduleWake("ChestInventoryChanged");
-    }
-
-    private void OnMenuChanged(
-        object? sender,
-        MenuChangedEventArgs e
-    )
-    {
-        if (!Config.Enabled || !Context.IsWorldReady)
-            return;
-
-        if (e.OldMenu is not ItemGrabMenu)
-            return;
-
-        ScheduleWake("ChestMenuClosed");
     }
 
     // ---------------------------------------------------------
