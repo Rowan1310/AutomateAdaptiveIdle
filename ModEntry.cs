@@ -1,4 +1,3 @@
-
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -8,6 +7,7 @@ using Netcode;
 using StardewModdingAPI;
 using StardewModdingAPI.Events;
 using StardewValley;
+using StardewValley.Objects;
 using SObject = StardewValley.Object;
 
 namespace Rowan1310.AutomateAdaptiveIdle;
@@ -15,18 +15,21 @@ namespace Rowan1310.AutomateAdaptiveIdle;
 internal sealed class ModEntry : Mod
 {
     private const string JunimoChestGlobalInventoryId = "JunimoChests";
-    private const string DeluxeGrabberFixUniqueId = "Rafia.DeluxeGrabberFix";
     private const int EventQuietTicks = 2;
 
     internal static ModEntry Instance { get; private set; } = null!;
     internal Config Config { get; private set; } = new();
 
     private Harmony? HarmonyInstance;
-    private IDeluxeGrabberFixApi? DeluxeGrabberFixApi;
 
     private readonly HashSet<SObject> ObservedMachines = new();
+
     private readonly HashSet<string> PendingWakeReasons =
         new(StringComparer.Ordinal);
+
+    // Chest internal grabber yang sudah memiliki pekerjaan tertunda.
+    // Satu chest hanya boleh memicu Wake sekali sampai kosong kembali.
+    private readonly HashSet<Chest> PendingGrabberChests = new();
 
     private int WakeQuietTicksRemaining;
     private bool RefreshPending;
@@ -66,7 +69,6 @@ internal sealed class ModEntry : Mod
         helper.Events.World.BuildingListChanged += OnBuildingListChanged;
         helper.Events.World.LocationListChanged += OnLocationListChanged;
 
-        // Hanya peti dunia dan Junimo Chest yang boleh memicu Wake.
         helper.Events.World.ChestInventoryChanged += OnChestInventoryChanged;
 
         Monitor.Log(
@@ -87,54 +89,6 @@ internal sealed class ModEntry : Mod
         }
 
         AutomatePatcher.Apply(HarmonyInstance!, Monitor);
-        ConnectDeluxeGrabberFix();
-    }
-
-    private void ConnectDeluxeGrabberFix()
-    {
-        try
-        {
-            DeluxeGrabberFixApi =
-                Helper.ModRegistry.GetApi<IDeluxeGrabberFixApi>(
-                    DeluxeGrabberFixUniqueId
-                );
-
-            if (DeluxeGrabberFixApi is null)
-            {
-                Monitor.Log(
-                    "DeluxeGrabberFix API not found; its grab events will be ignored.",
-                    LogLevel.Trace
-                );
-                return;
-            }
-
-            DeluxeGrabberFixApi.OnItemGrabbed +=
-                OnDeluxeGrabberFixItemGrabbed;
-
-            Monitor.Log(
-                "Connected to DeluxeGrabberFix OnItemGrabbed API event.",
-                LogLevel.Info
-            );
-        }
-        catch (Exception ex)
-        {
-            DeluxeGrabberFixApi = null;
-            Monitor.Log(
-                $"Could not connect to DeluxeGrabberFix API. {ex}",
-                LogLevel.Warn
-            );
-        }
-    }
-
-    private void OnDeluxeGrabberFixItemGrabbed(
-        Item item,
-        GameLocation location
-    )
-    {
-        if (!Config.Enabled || !Context.IsWorldReady)
-            return;
-
-        ScheduleWake("DeluxeGrabberFixItemGrabbed");
     }
 
     private void OnSaveLoaded(
@@ -144,6 +98,8 @@ internal sealed class ModEntry : Mod
     {
         if (!Config.Enabled)
             return;
+
+        PendingGrabberChests.Clear();
 
         RefreshMachineSubscriptions();
         ScheduleWake("SaveLoaded");
@@ -251,11 +207,8 @@ internal sealed class ModEntry : Mod
             if (changedObject is not SObject obj)
                 continue;
 
-            if (IsMonitoredMachine(obj)
-                || obj is StardewValley.Objects.Chest)
-            {
+            if (IsMonitoredMachine(obj) || obj is Chest)
                 return true;
-            }
         }
 
         return false;
@@ -272,6 +225,7 @@ internal sealed class ModEntry : Mod
 
         RefreshPending = true;
         RefreshQuietTicksRemaining = EventQuietTicks;
+
         ScheduleWake(reason);
     }
 
@@ -300,6 +254,7 @@ internal sealed class ModEntry : Mod
             {
                 RefreshPending = false;
                 RefreshQuietTicksRemaining = 0;
+
                 RefreshMachineSubscriptions();
             }
         }
@@ -324,8 +279,25 @@ internal sealed class ModEntry : Mod
     }
 
     // ---------------------------------------------------------
-    // CHEST EVENTS
+    // GRABBER PENDING WORK
     // ---------------------------------------------------------
+
+    private static bool IsGrabberInternalChest(
+        GameLocation location,
+        Chest chest
+    )
+    {
+        foreach (SObject obj in location.Objects.Values)
+        {
+            if (obj.heldObject.Value is Chest internalChest
+                && ReferenceEquals(internalChest, chest))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     private void OnChestInventoryChanged(
         object? sender,
@@ -335,9 +307,16 @@ internal sealed class ModEntry : Mod
         if (!Config.Enabled || !Context.IsWorldReady)
             return;
 
-        // Junimo Chest tetap menjadi pemicu Wake.
+        // Perubahan chest yang berasal dari proses Automate sendiri
+        // tidak boleh dianggap sebagai pekerjaan grabber baru.
+        if (AutomatePatcher.IsProcessing)
+            return;
+
+        Chest chest = e.Chest;
+
+        // 1. Junimo Chest tetap menjadi pemicu Wake biasa.
         if (string.Equals(
-            e.Chest.GlobalInventoryId,
+            chest.GlobalInventoryId,
             JunimoChestGlobalInventoryId,
             StringComparison.Ordinal
         ))
@@ -346,23 +325,76 @@ internal sealed class ModEntry : Mod
             return;
         }
 
-        // Fishing Treasure Chest dapat memakai Chest sementara
-        // sebagai inventori ItemGrabMenu. Peti sementara ini
-        // tidak terdaftar sebagai objek peti di lokasi dunia.
+        // 2. Periksa apakah chest ini merupakan penyimpanan internal
+        //    dari objek grabber yang ditempatkan di lokasi tersebut.
+        if (IsGrabberInternalChest(e.Location, chest))
+        {
+            if (chest.Items.Count > 0)
+            {
+                // Wake hanya pada transisi pertama ke Pending.
+                if (PendingGrabberChests.Add(chest))
+                {
+                    Monitor.Log(
+                        "Grabber storage changed: Idle -> Pending.",
+                        LogLevel.Trace
+                    );
+
+                    ScheduleWake("GrabberPendingWork");
+                }
+            }
+            else
+            {
+                PendingGrabberChests.Remove(chest);
+            }
+
+            return;
+        }
+
+        // 3. Fishing Treasure Chest dan chest sementara lainnya
+        //    tidak boleh memicu Wake.
         if (!e.Location.Objects.TryGetValue(
-                e.Chest.TileLocation,
+                chest.TileLocation,
                 out SObject placedChest
             )
-            || !ReferenceEquals(placedChest, e.Chest))
+            || !ReferenceEquals(placedChest, chest))
         {
             Monitor.Log(
                 "Ignored inventory change from a temporary or non-placed chest.",
                 LogLevel.Trace
             );
+
             return;
         }
 
+        // 4. Chest dunia biasa.
         ScheduleWake("ChestInventoryChanged");
+    }
+
+    // Dipanggil setelah satu rangkaian MachineGroup.Automate selesai.
+    // Perubahan inventori selama Automate diproses memang diabaikan,
+    // sehingga status Pending perlu diperiksa kembali di sini.
+    internal void OnAutomateProcessingCompleted()
+    {
+        if (PendingGrabberChests.Count == 0)
+            return;
+
+        List<Chest> completed = new();
+
+        foreach (Chest chest in PendingGrabberChests)
+        {
+            if (chest.Items.Count == 0)
+                completed.Add(chest);
+        }
+
+        foreach (Chest chest in completed)
+        {
+            PendingGrabberChests.Remove(chest);
+
+            Monitor.Log(
+                "Grabber storage emptied: Pending -> Idle.",
+                LogLevel.Trace
+            );
+        }
     }
 
     // ---------------------------------------------------------
@@ -430,14 +462,6 @@ internal sealed class ModEntry : Mod
         {
             Helper.Events.GameLoop.UpdateTicked -= OnUpdateTicked;
 
-            if (DeluxeGrabberFixApi is not null)
-            {
-                DeluxeGrabberFixApi.OnItemGrabbed -=
-                    OnDeluxeGrabberFixItemGrabbed;
-
-                DeluxeGrabberFixApi = null;
-            }
-
             foreach (SObject machine in ObservedMachines)
             {
                 machine.minutesUntilReady.fieldChangeEvent -=
@@ -446,6 +470,7 @@ internal sealed class ModEntry : Mod
 
             ObservedMachines.Clear();
             PendingWakeReasons.Clear();
+            PendingGrabberChests.Clear();
 
             RefreshPending = false;
             WakeQuietTicksRemaining = 0;
