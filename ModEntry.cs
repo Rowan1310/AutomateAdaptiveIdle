@@ -1,3 +1,4 @@
+
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -16,8 +17,6 @@ namespace Rowan1310.AutomateAdaptiveIdle;
 internal sealed class ModEntry : Mod
 {
     private const int EventQuietTicks = 2;
-    private const int NormalModeStartTime = 600;
-    private const int AdaptiveModeStartTime = 620;
     private const string JunimoChestGlobalInventoryId = "JunimoChests";
 
     internal static ModEntry Instance { get; private set; } = null!;
@@ -39,8 +38,6 @@ internal sealed class ModEntry : Mod
     private bool ChestStorageMenuOpen;
     private bool ForcedActivityActive;
 
-    private int SuppressedScheduledWakeEvents;
-
     private static readonly HashSet<string> MonitoredMachineNames =
         new(StringComparer.OrdinalIgnoreCase)
         {
@@ -60,12 +57,8 @@ internal sealed class ModEntry : Mod
             "Cask"
         };
 
-    private bool IsNormalMorningWindow =>
-        Game1.timeOfDay >= NormalModeStartTime &&
-        Game1.timeOfDay < AdaptiveModeStartTime;
-
-    private bool IsNormalModeActive =>
-        IsNormalMorningWindow || ChestStorageMenuOpen;
+    // AAI hanya dinonaktifkan sementara ketika menu peti penyimpanan terbuka.
+    private bool IsNormalModeActive => ChestStorageMenuOpen;
 
     public override void Entry(IModHelper helper)
     {
@@ -303,10 +296,7 @@ internal sealed class ModEntry : Mod
             return;
 
         if (IsNormalModeActive)
-        {
-            SuppressedScheduledWakeEvents++;
             return;
-        }
 
         PendingWakeReasons.Add(reason);
         WakeQuietTicksRemaining = EventQuietTicks;
@@ -333,7 +323,7 @@ internal sealed class ModEntry : Mod
             AutomatePatcher.SetForcedSleep(true);
 
             Monitor.Log(
-                "FORCED SLEEP: cutscene or minigame started. Automate update and machine processing are paused.",
+                "FORCED SLEEP: cutscene or minigame started. Pending Wake cleared.",
                 LogLevel.Info
             );
         }
@@ -342,9 +332,11 @@ internal sealed class ModEntry : Mod
             AutomatePatcher.SetForcedSleep(false);
 
             Monitor.Log(
-                "FORCED SLEEP ended: AAI resumed. No automatic Wake was issued.",
+                "FORCED SLEEP ended. Scheduling a fresh Wake.",
                 LogLevel.Info
             );
+
+            ScheduleWake("ForcedActivityEnded");
         }
     }
 
@@ -364,12 +356,8 @@ internal sealed class ModEntry : Mod
         {
             AutomatePatcher.SetNormalSchedule(true);
 
-            string reason = ChestStorageMenuOpen
-                ? "storage chest menu"
-                : "06:00 morning schedule";
-
             Monitor.Log(
-                $"AAI OFF: {reason}. Automate uses its original countdown.",
+                "AAI OFF: storage chest menu opened. Automate uses its original countdown.",
                 LogLevel.Info
             );
 
@@ -384,16 +372,6 @@ internal sealed class ModEntry : Mod
         );
 
         AutomatePatcher.Wake(wakeReason);
-
-        if (wakeReason == "MorningScheduleEnded")
-        {
-            Monitor.Log(
-                $"Suppressed events during normal mode: {SuppressedScheduledWakeEvents}.",
-                LogLevel.Trace
-            );
-
-            SuppressedScheduledWakeEvents = 0;
-        }
     }
 
     private void OnUpdateTicked(
@@ -405,8 +383,6 @@ internal sealed class ModEntry : Mod
             return;
 
         UpdateForcedActivityState();
-
-        SyncNormalModeState("MorningScheduleEnded");
 
         if (RefreshPending)
         {
@@ -467,10 +443,7 @@ internal sealed class ModEntry : Mod
             return;
 
         if (IsNormalModeActive)
-        {
-            SuppressedScheduledWakeEvents++;
             return;
-        }
 
         if (AutomatePatcher.IsProcessing)
             return;
@@ -558,7 +531,6 @@ internal sealed class ModEntry : Mod
             RefreshPending = false;
             WakeQuietTicksRemaining = 0;
             RefreshQuietTicksRemaining = 0;
-            SuppressedScheduledWakeEvents = 0;
 
             ChestStorageMenuOpen = false;
             LastNormalModeState = false;
