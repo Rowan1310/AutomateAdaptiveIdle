@@ -78,11 +78,6 @@ internal sealed class ModEntry : Mod
         helper.Events.World.BuildingListChanged += OnBuildingListChanged;
         helper.Events.World.LocationListChanged += OnLocationListChanged;
         helper.Events.World.ChestInventoryChanged += OnChestInventoryChanged;
-
-        Monitor.Log(
-            "Automate Adaptive Idle initialized.",
-            LogLevel.Info
-        );
     }
 
     private void OnGameLaunched(
@@ -91,14 +86,7 @@ internal sealed class ModEntry : Mod
     )
     {
         if (!Config.Enabled)
-        {
-            Monitor.Log(
-                "Adaptive idle disabled.",
-                LogLevel.Info
-            );
-
             return;
-        }
 
         AutomatePatcher.Apply(
             HarmonyInstance!,
@@ -163,21 +151,6 @@ internal sealed class ModEntry : Mod
 
         if (wasOpen == ChestStorageMenuOpen)
             return;
-
-        if (ChestStorageMenuOpen)
-        {
-            Monitor.Log(
-                "Storage chest menu opened.",
-                LogLevel.Trace
-            );
-        }
-        else
-        {
-            Monitor.Log(
-                "Storage chest menu closed.",
-                LogLevel.Trace
-            );
-        }
 
         SyncNormalModeState("ChestStorageMenuClosed");
     }
@@ -321,20 +294,10 @@ internal sealed class ModEntry : Mod
             WakeQuietTicksRemaining = 0;
 
             AutomatePatcher.SetForcedSleep(true);
-
-            Monitor.Log(
-                "FORCED SLEEP: cutscene or minigame started. Pending Wake cleared.",
-                LogLevel.Info
-            );
         }
         else
         {
             AutomatePatcher.SetForcedSleep(false);
-
-            Monitor.Log(
-                "FORCED SLEEP ended. Scheduling a fresh Wake.",
-                LogLevel.Info
-            );
 
             ScheduleWake("ForcedActivityEnded");
         }
@@ -355,22 +318,10 @@ internal sealed class ModEntry : Mod
         if (normalModeActive)
         {
             AutomatePatcher.SetNormalSchedule(true);
-
-            Monitor.Log(
-                "AAI OFF: storage chest menu opened. Automate uses its original countdown.",
-                LogLevel.Info
-            );
-
             return;
         }
 
         AutomatePatcher.SetNormalSchedule(false);
-
-        Monitor.Log(
-            $"AAI ON: {wakeReason}. Starting a 30-tick Wake window.",
-            LogLevel.Info
-        );
-
         AutomatePatcher.Wake(wakeReason);
     }
 
@@ -474,8 +425,6 @@ internal sealed class ModEntry : Mod
 
         ObservedMachines.Clear();
 
-        int subscribed = 0;
-
         foreach (GameLocation location in Game1.locations)
         {
             foreach (SObject obj in location.Objects.Values)
@@ -487,14 +436,8 @@ internal sealed class ModEntry : Mod
                     OnMinutesUntilReadyChanged;
 
                 ObservedMachines.Add(obj);
-                subscribed++;
             }
         }
-
-        Monitor.Log(
-            $"Machine subscriptions refreshed: {subscribed}.",
-            LogLevel.Trace
-        );
     }
 
     private static bool IsMonitoredMachine(SObject obj)
