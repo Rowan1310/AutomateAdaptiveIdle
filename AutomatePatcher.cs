@@ -1,3 +1,4 @@
+
 using System;
 using System.Reflection;
 using System.Threading;
@@ -128,11 +129,6 @@ internal static class AutomatePatcher
             Interlocked.Exchange(ref ForcedSleepActive, 0);
 
             IsPatched = true;
-
-            monitor.Log(
-                $"Adaptive event-driven patch installed. Awake window: {AwakeDurationTicks} ticks.",
-                LogLevel.Info
-            );
         }
         catch (Exception ex)
         {
@@ -163,18 +159,13 @@ internal static class AutomatePatcher
             return;
         }
 
-        int generation = Interlocked.Increment(
+        Interlocked.Increment(
             ref WakeGeneration
         );
 
         Interlocked.Exchange(
             ref AwakeTicksRemaining,
             AwakeDurationTicks
-        );
-
-        Monitor?.Log(
-            $"WAKE: {reason}. Generation: {generation}. Active window: {AwakeDurationTicks} ticks.",
-            LogLevel.Trace
         );
     }
 
@@ -204,18 +195,6 @@ internal static class AutomatePatcher
                 ref LastAppliedWakeGeneration,
                 Volatile.Read(ref WakeGeneration)
             );
-
-            Monitor?.Log(
-                "Forced sleep enabled. Automate update/countdown frozen.",
-                LogLevel.Trace
-            );
-        }
-        else
-        {
-            Monitor?.Log(
-                "Forced sleep disabled. Adaptive mode resumed without Wake.",
-                LogLevel.Trace
-            );
         }
     }
 
@@ -243,21 +222,6 @@ internal static class AutomatePatcher
             ref LastAppliedWakeGeneration,
             Volatile.Read(ref WakeGeneration)
         );
-
-        if (enabled)
-        {
-            Monitor?.Log(
-                "Normal schedule enabled. Original Automate countdown is untouched.",
-                LogLevel.Trace
-            );
-        }
-        else
-        {
-            Monitor?.Log(
-                "Normal schedule disabled. Adaptive Wake/Sleep is active.",
-                LogLevel.Trace
-            );
-        }
     }
 
     // Return false = hentikan update Automate sepenuhnya.
@@ -339,11 +303,6 @@ internal static class AutomatePatcher
             Interlocked.Exchange(
                 ref AwakeTicksRemaining,
                 0
-            );
-
-            Monitor?.Log(
-                "SLEEP: Automate active window expired.",
-                LogLevel.Trace
             );
         }
     }
