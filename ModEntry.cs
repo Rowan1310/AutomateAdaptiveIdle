@@ -8,6 +8,7 @@ using Netcode;
 using StardewModdingAPI;
 using StardewModdingAPI.Events;
 using StardewValley;
+using StardewValley.Buildings;
 using StardewValley.Menus;
 using StardewValley.Objects;
 using SObject = StardewValley.Object;
@@ -18,6 +19,7 @@ internal sealed class ModEntry : Mod
 {
     private const int EventQuietTicks = 2;
     private const string JunimoChestGlobalInventoryId = "JunimoChests";
+    private const int AutoGrabberParentSheetIndex = 165;
 
     internal static ModEntry Instance { get; private set; } = null!;
     internal Config Config { get; private set; } = new();
@@ -35,7 +37,7 @@ internal sealed class ModEntry : Mod
     private int RefreshQuietTicksRemaining;
 
     private bool LastNormalModeState;
-    private bool ChestStorageMenuOpen;
+    private bool StorageContainerMenuOpen;
     private bool ForcedActivityActive;
 
     private static readonly HashSet<string> MonitoredMachineNames =
@@ -57,8 +59,9 @@ internal sealed class ModEntry : Mod
             "Cask"
         };
 
-    // AAI hanya dinonaktifkan sementara ketika menu peti penyimpanan terbuka.
-    private bool IsNormalModeActive => ChestStorageMenuOpen;
+    // AAI dinonaktifkan sementara saat menu Chest,
+    // Junimo Chest, atau AutoGrabber terbuka.
+    private bool IsNormalModeActive => StorageContainerMenuOpen;
 
     public override void Entry(IModHelper helper)
     {
@@ -102,8 +105,8 @@ internal sealed class ModEntry : Mod
         if (!Config.Enabled)
             return;
 
-        ChestStorageMenuOpen =
-            IsStorageChestMenu(Game1.activeClickableMenu);
+        StorageContainerMenuOpen =
+            IsStorageContainerMenu(Game1.activeClickableMenu);
 
         LastNormalModeState = IsNormalModeActive;
 
@@ -130,10 +133,19 @@ internal sealed class ModEntry : Mod
         ScheduleWorldRefresh("DayStarted");
     }
 
-    private static bool IsStorageChestMenu(object? menu)
+    private static bool IsStorageContainerMenu(object? menu)
     {
-        return menu is ItemGrabMenu itemMenu
-            && itemMenu.context is Chest;
+        if (menu is not ItemGrabMenu itemMenu)
+            return false;
+
+        return itemMenu.context is Chest
+            || IsAutoGrabberContext(itemMenu.context);
+    }
+
+    private static bool IsAutoGrabberContext(object? context)
+    {
+        return context is SObject obj
+            && obj.ParentSheetIndex == AutoGrabberParentSheetIndex;
     }
 
     private void OnMenuChanged(
@@ -144,15 +156,23 @@ internal sealed class ModEntry : Mod
         if (!Config.Enabled || !Context.IsWorldReady)
             return;
 
-        bool wasOpen = ChestStorageMenuOpen;
+        bool wasOpen = StorageContainerMenuOpen;
 
-        ChestStorageMenuOpen =
-            IsStorageChestMenu(e.NewMenu);
+        bool oldMenuWasAutoGrabber = IsAutoGrabberContext(
+            (e.OldMenu as ItemGrabMenu)?.context
+        );
 
-        if (wasOpen == ChestStorageMenuOpen)
+        StorageContainerMenuOpen =
+            IsStorageContainerMenu(e.NewMenu);
+
+        if (wasOpen == StorageContainerMenuOpen)
             return;
 
-        SyncNormalModeState("ChestStorageMenuClosed");
+        SyncNormalModeState(
+            oldMenuWasAutoGrabber
+                ? "AutoGrabberMenuClosed"
+                : "ChestStorageMenuClosed"
+        );
     }
 
     private void OnObjectListChanged(
@@ -382,15 +402,17 @@ internal sealed class ModEntry : Mod
 
         Chest chest = e.Chest;
 
-        if (!e.Location.Objects.TryGetValue(
-            chest.TileLocation,
-            out SObject? placedChest
-        ))
-        {
-            return;
-        }
+        bool isPlacedChest =
+            e.Location.Objects.TryGetValue(
+                chest.TileLocation,
+                out SObject? placedChest
+            )
+            && ReferenceEquals(placedChest, chest);
 
-        if (!ReferenceEquals(placedChest, chest))
+        bool isMillOutputChest =
+            IsMillOutputChest(e.Location, chest);
+
+        if (!isPlacedChest && !isMillOutputChest)
             return;
 
         if (IsNormalModeActive)
@@ -398,6 +420,12 @@ internal sealed class ModEntry : Mod
 
         if (AutomatePatcher.IsProcessing)
             return;
+
+        if (isMillOutputChest)
+        {
+            ScheduleWake("MillOutputChanged");
+            return;
+        }
 
         if (string.Equals(
             chest.GlobalInventoryId,
@@ -410,6 +438,32 @@ internal sealed class ModEntry : Mod
         }
 
         ScheduleWake("ChestInventoryChanged");
+    }
+
+    private static bool IsMillOutputChest(
+        GameLocation location,
+        Chest chest
+    )
+    {
+        foreach (Building building in location.buildings)
+        {
+            if (!string.Equals(
+                building.buildingType.Value,
+                "Mill",
+                StringComparison.OrdinalIgnoreCase
+            ))
+            {
+                continue;
+            }
+
+            Chest? outputChest =
+                building.GetBuildingChest("Output");
+
+            if (ReferenceEquals(outputChest, chest))
+                return true;
+        }
+
+        return false;
     }
 
     private void RefreshMachineSubscriptions()
@@ -475,7 +529,7 @@ internal sealed class ModEntry : Mod
             WakeQuietTicksRemaining = 0;
             RefreshQuietTicksRemaining = 0;
 
-            ChestStorageMenuOpen = false;
+            StorageContainerMenuOpen = false;
             LastNormalModeState = false;
             ForcedActivityActive = false;
 
