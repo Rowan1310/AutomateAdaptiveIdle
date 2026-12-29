@@ -21,7 +21,6 @@ internal sealed class ModEntry : Mod
     private const string JunimoChestGlobalInventoryId = "JunimoChests";
     private const int AutoGrabberParentSheetIndex = 165;
 
-    // Heavy Furnace IDs.
     private const string HeavyFurnaceQualifiedId = "(BC)HeavyFurnace";
     private const string HeavyFurnaceAlternateId = "HeavyFurnace";
 
@@ -31,6 +30,11 @@ internal sealed class ModEntry : Mod
     private Harmony? HarmonyInstance;
 
     private readonly HashSet<SObject> ObservedMachines = new();
+
+    // Menyimpan lokasi setiap mesin yang dipantau.
+    // Digunakan untuk mencocokkan mesin dengan IMachine milik Automate.
+    private readonly Dictionary<SObject, GameLocation>
+        ObservedMachineLocations = new();
 
     private readonly HashSet<string> PendingWakeReasons =
         new(StringComparer.Ordinal);
@@ -62,8 +66,6 @@ internal sealed class ModEntry : Mod
             "Cask"
         };
 
-    // AAI dinonaktifkan sementara saat menu Chest,
-    // Junimo Chest, atau AutoGrabber terbuka.
     private bool IsNormalModeActive => StorageContainerMenuOpen;
 
     public override void Entry(IModHelper helper)
@@ -93,6 +95,10 @@ internal sealed class ModEntry : Mod
     {
         if (!Config.Enabled)
             return;
+
+        AutomatePatcher.SetMonitoredMachinePredicate(
+            IsMonitoredAutomateMachine
+        );
 
         AutomatePatcher.Apply(
             HarmonyInstance!,
@@ -298,7 +304,6 @@ internal sealed class ModEntry : Mod
         WakeQuietTicksRemaining = EventQuietTicks;
     }
 
-    // Deteksi cutscene dan minigame.
     private void UpdateForcedActivityState()
     {
         bool forcedSleep =
@@ -481,6 +486,7 @@ internal sealed class ModEntry : Mod
         }
 
         ObservedMachines.Clear();
+        ObservedMachineLocations.Clear();
 
         foreach (GameLocation location in Game1.locations)
         {
@@ -493,13 +499,11 @@ internal sealed class ModEntry : Mod
                     OnMinutesUntilReadyChanged;
 
                 ObservedMachines.Add(obj);
+                ObservedMachineLocations[obj] = location;
             }
         }
     }
 
-    // Pemantauan mesin:
-    // 1. Mesin vanilla dikenali melalui nama.
-    // 2. Heavy Furnace dikenali melalui QualifiedItemId.
     private static bool IsMonitoredMachine(SObject obj)
     {
         if (MonitoredMachineNames.Contains(obj.Name))
@@ -517,6 +521,110 @@ internal sealed class ModEntry : Mod
             HeavyFurnaceAlternateId,
             StringComparison.OrdinalIgnoreCase
         );
+    }
+
+    // Dipanggil oleh AutomatePatcher saat TryPushOutput berhasil.
+    // Hanya mesin yang cocok dengan daftar pantauan AAI yang lolos.
+    private static bool IsMonitoredAutomateMachine(object machine)
+    {
+        try
+        {
+            Type machineType = machine.GetType();
+
+            PropertyInfo? locationProperty = machineType.GetProperty(
+                "Location",
+                BindingFlags.Instance |
+                BindingFlags.Public |
+                BindingFlags.NonPublic
+            );
+
+            PropertyInfo? tileAreaProperty = machineType.GetProperty(
+                "TileArea",
+                BindingFlags.Instance |
+                BindingFlags.Public |
+                BindingFlags.NonPublic
+            );
+
+            object? locationValue =
+                locationProperty?.GetValue(machine);
+
+            object? tileArea =
+                tileAreaProperty?.GetValue(machine);
+
+            if (locationValue is not GameLocation location ||
+                tileArea is null)
+            {
+                return false;
+            }
+
+            Type areaType = tileArea.GetType();
+
+            int areaX = ReadIntProperty(areaType, tileArea, "X");
+            int areaY = ReadIntProperty(areaType, tileArea, "Y");
+            int areaWidth = ReadIntProperty(areaType, tileArea, "Width");
+            int areaHeight = ReadIntProperty(areaType, tileArea, "Height");
+
+            foreach (SObject monitored in Instance.ObservedMachines)
+            {
+                if (!Instance.ObservedMachineLocations.TryGetValue(
+                    monitored,
+                    out GameLocation? monitoredLocation
+                ))
+                {
+                    continue;
+                }
+
+                if (!ReferenceEquals(monitoredLocation, location))
+                    continue;
+
+                int tileX = (int)monitored.TileLocation.X;
+                int tileY = (int)monitored.TileLocation.Y;
+
+                // Sebagian wrapper mesin memakai area satu tile.
+                if (areaWidth <= 0 || areaHeight <= 0)
+                {
+                    if (areaX == tileX && areaY == tileY)
+                        return true;
+
+                    continue;
+                }
+
+                if (tileX >= areaX &&
+                    tileX < areaX + areaWidth &&
+                    tileY >= areaY &&
+                    tileY < areaY + areaHeight)
+                {
+                    return true;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Instance?.Monitor.Log(
+                $"Could not identify the Automate machine for AAI filtering:\n{ex}",
+                LogLevel.Trace
+            );
+        }
+
+        return false;
+    }
+
+    private static int ReadIntProperty(
+        Type type,
+        object instance,
+        string propertyName
+    )
+    {
+        PropertyInfo? property = type.GetProperty(
+            propertyName,
+            BindingFlags.Instance |
+            BindingFlags.Public |
+            BindingFlags.NonPublic
+        );
+
+        return property?.GetValue(instance) is int value
+            ? value
+            : 0;
     }
 
     private static void OnMinutesUntilReadyChanged(
@@ -543,6 +651,7 @@ internal sealed class ModEntry : Mod
             }
 
             ObservedMachines.Clear();
+            ObservedMachineLocations.Clear();
             PendingWakeReasons.Clear();
 
             RefreshPending = false;
