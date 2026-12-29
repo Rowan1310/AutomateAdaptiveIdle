@@ -53,7 +53,6 @@ internal sealed class ModEntry : Mod
             "Preserves Jar",
             "Bee House",
             "Slime Egg-Press",
-            "Slime Incubator",
             "Fish Smoker",
             "Dehydrator",
             "Cask"
