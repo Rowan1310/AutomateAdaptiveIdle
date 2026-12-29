@@ -28,13 +28,15 @@ internal static class AutomatePatcher
     private static readonly HashSet<object> GroupsWithOutput =
         new(ReferenceEqualityComparer.Instance);
 
+    private static readonly Queue<object> PendingMergeGroups = new();
+
+    private static readonly HashSet<object> QueuedMergeGroups =
+        new(ReferenceEqualityComparer.Instance);
+
     internal static bool IsProcessing =>
         Volatile.Read(ref ProcessingDepth) > 0;
 
-    public static void Apply(
-        Harmony harmony,
-        IMonitor monitor
-    )
+    public static void Apply(Harmony harmony, IMonitor monitor)
     {
         if (IsPatched)
             return;
@@ -57,28 +59,23 @@ internal static class AutomatePatcher
                     "Automate types not found. Patch was not installed.",
                     LogLevel.Warn
                 );
-
                 return;
             }
 
             MethodInfo? updateMethod = AccessTools.Method(
-                automateType,
-                "OnUpdateTicked"
+                automateType, "OnUpdateTicked"
             );
 
             MethodInfo? groupMethod = AccessTools.Method(
-                machineGroupType,
-                "Automate"
+                machineGroupType, "Automate"
             );
 
             MethodInfo? pushOutputMethod = AccessTools.Method(
-                machineGroupType,
-                "TryPushOutput"
+                machineGroupType, "TryPushOutput"
             );
 
             FieldInfo? countdownField = AccessTools.Field(
-                automateType,
-                "AutomateCountdown"
+                automateType, "AutomateCountdown"
             );
 
             if (updateMethod == null ||
@@ -87,57 +84,52 @@ internal static class AutomatePatcher
                 countdownField == null)
             {
                 monitor.Log(
-                    "Required Automate members not found. "
-                    + "AAI patches were not installed.",
+                    "Required Automate members not found. AAI patches were not installed.",
                     LogLevel.Warn
                 );
-
                 return;
             }
 
-            MethodInfo updatePrefix = AccessTools.Method(
-                typeof(AutomatePatcher),
-                nameof(UpdatePrefix)
-            )!;
-
-            MethodInfo updatePostfix = AccessTools.Method(
-                typeof(AutomatePatcher),
-                nameof(UpdatePostfix)
-            )!;
-
-            MethodInfo groupPrefix = AccessTools.Method(
-                typeof(AutomatePatcher),
-                nameof(MachineGroupPrefix)
-            )!;
-
-            MethodInfo groupPostfix = AccessTools.Method(
-                typeof(AutomatePatcher),
-                nameof(MachineGroupPostfix)
-            )!;
-
-            MethodInfo outputPostfix = AccessTools.Method(
-                typeof(AutomatePatcher),
-                nameof(TryPushOutputPostfix)
-            )!;
-
-            // Deteksi output mesin yang berhasil masuk ke penyimpanan.
             harmony.Patch(
                 pushOutputMethod,
-                postfix: new HarmonyMethod(outputPostfix)
+                postfix: new HarmonyMethod(
+                    AccessTools.Method(
+                        typeof(AutomatePatcher),
+                        nameof(TryPushOutputPostfix)
+                    )!
+                )
             );
 
-            // Pantau proses MachineGroup.
             harmony.Patch(
                 groupMethod,
-                prefix: new HarmonyMethod(groupPrefix),
-                postfix: new HarmonyMethod(groupPostfix)
+                prefix: new HarmonyMethod(
+                    AccessTools.Method(
+                        typeof(AutomatePatcher),
+                        nameof(MachineGroupPrefix)
+                    )!
+                ),
+                postfix: new HarmonyMethod(
+                    AccessTools.Method(
+                        typeof(AutomatePatcher),
+                        nameof(MachineGroupPostfix)
+                    )!
+                )
             );
 
-            // Kontrol waktu tidur dan bangun Automate.
             harmony.Patch(
                 updateMethod,
-                prefix: new HarmonyMethod(updatePrefix),
-                postfix: new HarmonyMethod(updatePostfix)
+                prefix: new HarmonyMethod(
+                    AccessTools.Method(
+                        typeof(AutomatePatcher),
+                        nameof(UpdatePrefix)
+                    )!
+                ),
+                postfix: new HarmonyMethod(
+                    AccessTools.Method(
+                        typeof(AutomatePatcher),
+                        nameof(UpdatePostfix)
+                    )!
+                )
             );
 
             CountdownField = countdownField;
@@ -150,11 +142,13 @@ internal static class AutomatePatcher
             Interlocked.Exchange(ref ForcedSleepActive, 0);
 
             GroupsWithOutput.Clear();
+            PendingMergeGroups.Clear();
+            QueuedMergeGroups.Clear();
 
             IsPatched = true;
 
             monitor.Log(
-                "AAI patches installed, including connected chest stack merger.",
+                "AAI patches installed. Auto Merge queue enabled; Junimo Chests excluded.",
                 LogLevel.Info
             );
         }
@@ -168,13 +162,12 @@ internal static class AutomatePatcher
             Interlocked.Exchange(ref ForcedSleepActive, 0);
 
             GroupsWithOutput.Clear();
+            PendingMergeGroups.Clear();
+            QueuedMergeGroups.Clear();
 
             IsPatched = false;
 
-            monitor.Log(
-                $"Patch failed:\n{ex}",
-                LogLevel.Error
-            );
+            monitor.Log($"Patch failed:\n{ex}", LogLevel.Error);
         }
     }
 
@@ -185,9 +178,7 @@ internal static class AutomatePatcher
 
         if (Volatile.Read(ref NormalScheduleActive) == 1 ||
             Volatile.Read(ref ForcedSleepActive) == 1)
-        {
             return;
-        }
 
         Interlocked.Increment(ref WakeGeneration);
 
@@ -214,10 +205,7 @@ internal static class AutomatePatcher
 
         if (enabled)
         {
-            Interlocked.Exchange(
-                ref AwakeTicksRemaining,
-                0
-            );
+            Interlocked.Exchange(ref AwakeTicksRemaining, 0);
 
             Volatile.Write(
                 ref LastAppliedWakeGeneration,
@@ -241,10 +229,7 @@ internal static class AutomatePatcher
         if (previous == value)
             return;
 
-        Interlocked.Exchange(
-            ref AwakeTicksRemaining,
-            0
-        );
+        Interlocked.Exchange(ref AwakeTicksRemaining, 0);
 
         Volatile.Write(
             ref LastAppliedWakeGeneration,
@@ -257,10 +242,7 @@ internal static class AutomatePatcher
         out int __state
     )
     {
-        int generation = Volatile.Read(
-            ref WakeGeneration
-        );
-
+        int generation = Volatile.Read(ref WakeGeneration);
         __state = generation;
 
         if (Volatile.Read(ref ForcedSleepActive) == 1)
@@ -269,11 +251,7 @@ internal static class AutomatePatcher
         if (Volatile.Read(ref NormalScheduleActive) == 1)
             return true;
 
-        bool awake = Volatile.Read(
-            ref AwakeTicksRemaining
-        ) > 0;
-
-        if (!awake)
+        if (Volatile.Read(ref AwakeTicksRemaining) <= 0)
             return true;
 
         if (Volatile.Read(ref LastAppliedWakeGeneration) == generation)
@@ -281,10 +259,7 @@ internal static class AutomatePatcher
 
         try
         {
-            CountdownField?.SetValue(
-                __instance,
-                0
-            );
+            CountdownField?.SetValue(__instance, 0);
 
             Volatile.Write(
                 ref LastAppliedWakeGeneration,
@@ -304,18 +279,17 @@ internal static class AutomatePatcher
 
     private static void UpdatePostfix(int __state)
     {
+        // Satu grup saja diproses setelah siklus Automate selesai.
+        ProcessOnePendingMerge();
+
         if (Volatile.Read(ref ForcedSleepActive) == 1 ||
             Volatile.Read(ref NormalScheduleActive) == 1)
-        {
             return;
-        }
 
         if (Volatile.Read(ref WakeGeneration) != __state)
             return;
 
-        int remaining = Volatile.Read(
-            ref AwakeTicksRemaining
-        );
+        int remaining = Volatile.Read(ref AwakeTicksRemaining);
 
         if (remaining <= 0)
             return;
@@ -325,17 +299,10 @@ internal static class AutomatePatcher
         );
 
         if (after <= 0)
-        {
-            Interlocked.Exchange(
-                ref AwakeTicksRemaining,
-                0
-            );
-        }
+            Interlocked.Exchange(ref AwakeTicksRemaining, 0);
     }
 
-    private static bool MachineGroupPrefix(
-        out bool __state
-    )
+    private static bool MachineGroupPrefix(out bool __state)
     {
         if (Volatile.Read(ref ForcedSleepActive) == 1)
         {
@@ -354,25 +321,18 @@ internal static class AutomatePatcher
         __state = allowed;
 
         if (allowed)
-        {
-            Interlocked.Increment(
-                ref ProcessingDepth
-            );
-        }
+            Interlocked.Increment(ref ProcessingDepth);
 
         return allowed;
     }
 
-    // Tandai kelompok yang benar-benar berhasil mengeluarkan produk.
     private static void TryPushOutputPostfix(
         object __instance,
         bool __result
     )
     {
-        if (!__result)
-            return;
-
-        GroupsWithOutput.Add(__instance);
+        if (__result)
+            GroupsWithOutput.Add(__instance);
     }
 
     private static void MachineGroupPostfix(
@@ -383,28 +343,35 @@ internal static class AutomatePatcher
         if (!__state)
             return;
 
-        int depth = Interlocked.Decrement(
-            ref ProcessingDepth
-        );
+        int depth = Interlocked.Decrement(ref ProcessingDepth);
 
         if (depth < 0)
-        {
-            Interlocked.Exchange(
-                ref ProcessingDepth,
-                0
-            );
+            Interlocked.Exchange(ref ProcessingDepth, 0);
 
-            depth = 0;
-        }
+        // Hanya grup aktif dengan output berhasil yang masuk antrean.
+        if (!GroupsWithOutput.Remove(__instance))
+            return;
 
-        // Hanya jalankan merger jika ada output yang berhasil
-        // dipindahkan oleh kelompok mesin ini.
-        if (GroupsWithOutput.Remove(__instance))
-        {
-            ChestStackMerger.MergeGroupContainers(
-                __instance,
-                Monitor
-            );
-        }
+        if (QueuedMergeGroups.Add(__instance))
+            PendingMergeGroups.Enqueue(__instance);
+    }
+
+    private static void ProcessOnePendingMerge()
+    {
+        // Jangan menjalankan Auto Merge ketika cutscene/minigame aktif.
+        if (Volatile.Read(ref ForcedSleepActive) == 1)
+            return;
+
+        if (PendingMergeGroups.Count == 0)
+            return;
+
+        object machineGroup = PendingMergeGroups.Dequeue();
+
+        QueuedMergeGroups.Remove(machineGroup);
+
+        ChestStackMerger.MergeGroupContainers(
+            machineGroup,
+            Monitor
+        );
     }
 }
