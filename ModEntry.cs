@@ -21,6 +21,10 @@ internal sealed class ModEntry : Mod
     private const string JunimoChestGlobalInventoryId = "JunimoChests";
     private const int AutoGrabberParentSheetIndex = 165;
 
+    // Heavy Furnace IDs.
+    private const string HeavyFurnaceQualifiedId = "(BC)HeavyFurnace";
+    private const string HeavyFurnaceAlternateId = "HeavyFurnace";
+
     internal static ModEntry Instance { get; private set; } = null!;
     internal Config Config { get; private set; } = new();
 
@@ -493,9 +497,26 @@ internal sealed class ModEntry : Mod
         }
     }
 
+    // Pemantauan mesin:
+    // 1. Mesin vanilla dikenali melalui nama.
+    // 2. Heavy Furnace dikenali melalui QualifiedItemId.
     private static bool IsMonitoredMachine(SObject obj)
     {
-        return MonitoredMachineNames.Contains(obj.Name);
+        if (MonitoredMachineNames.Contains(obj.Name))
+            return true;
+
+        string qualifiedItemId = obj.QualifiedItemId;
+
+        return string.Equals(
+            qualifiedItemId,
+            HeavyFurnaceQualifiedId,
+            StringComparison.OrdinalIgnoreCase
+        )
+        || string.Equals(
+            qualifiedItemId,
+            HeavyFurnaceAlternateId,
+            StringComparison.OrdinalIgnoreCase
+        );
     }
 
     private static void OnMinutesUntilReadyChanged(
