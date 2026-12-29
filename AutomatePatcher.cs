@@ -1,5 +1,6 @@
 
 using System;
+using System.Collections.Generic;
 using System.Reflection;
 using System.Threading;
 using HarmonyLib;
@@ -19,13 +20,13 @@ internal static class AutomatePatcher
     private static int LastAppliedWakeGeneration;
 
     private static int ProcessingDepth;
-
     private static int NormalScheduleActive;
-
-    // 1 = paksa sleep selama cutscene/minigame.
     private static int ForcedSleepActive;
 
     private static bool IsPatched;
+
+    private static readonly HashSet<object> GroupsWithOutput =
+        new(ReferenceEqualityComparer.Instance);
 
     internal static bool IsProcessing =>
         Volatile.Read(ref ProcessingDepth) > 0;
@@ -70,6 +71,11 @@ internal static class AutomatePatcher
                 "Automate"
             );
 
+            MethodInfo? pushOutputMethod = AccessTools.Method(
+                machineGroupType,
+                "TryPushOutput"
+            );
+
             FieldInfo? countdownField = AccessTools.Field(
                 automateType,
                 "AutomateCountdown"
@@ -77,10 +83,12 @@ internal static class AutomatePatcher
 
             if (updateMethod == null ||
                 groupMethod == null ||
+                pushOutputMethod == null ||
                 countdownField == null)
             {
                 monitor.Log(
-                    "Required Automate members not found.",
+                    "Required Automate members not found. "
+                    + "AAI patches were not installed.",
                     LogLevel.Warn
                 );
 
@@ -107,12 +115,25 @@ internal static class AutomatePatcher
                 nameof(MachineGroupPostfix)
             )!;
 
+            MethodInfo outputPostfix = AccessTools.Method(
+                typeof(AutomatePatcher),
+                nameof(TryPushOutputPostfix)
+            )!;
+
+            // Deteksi output mesin yang berhasil masuk ke penyimpanan.
+            harmony.Patch(
+                pushOutputMethod,
+                postfix: new HarmonyMethod(outputPostfix)
+            );
+
+            // Pantau proses MachineGroup.
             harmony.Patch(
                 groupMethod,
                 prefix: new HarmonyMethod(groupPrefix),
                 postfix: new HarmonyMethod(groupPostfix)
             );
 
+            // Kontrol waktu tidur dan bangun Automate.
             harmony.Patch(
                 updateMethod,
                 prefix: new HarmonyMethod(updatePrefix),
@@ -128,7 +149,14 @@ internal static class AutomatePatcher
             Interlocked.Exchange(ref NormalScheduleActive, 0);
             Interlocked.Exchange(ref ForcedSleepActive, 0);
 
+            GroupsWithOutput.Clear();
+
             IsPatched = true;
+
+            monitor.Log(
+                "AAI patches installed, including connected chest stack merger.",
+                LogLevel.Info
+            );
         }
         catch (Exception ex)
         {
@@ -138,6 +166,8 @@ internal static class AutomatePatcher
             Interlocked.Exchange(ref ProcessingDepth, 0);
             Interlocked.Exchange(ref NormalScheduleActive, 0);
             Interlocked.Exchange(ref ForcedSleepActive, 0);
+
+            GroupsWithOutput.Clear();
 
             IsPatched = false;
 
@@ -159,9 +189,7 @@ internal static class AutomatePatcher
             return;
         }
 
-        Interlocked.Increment(
-            ref WakeGeneration
-        );
+        Interlocked.Increment(ref WakeGeneration);
 
         Interlocked.Exchange(
             ref AwakeTicksRemaining,
@@ -224,8 +252,6 @@ internal static class AutomatePatcher
         );
     }
 
-    // Return false = hentikan update Automate sepenuhnya.
-    // Countdown tidak berkurang selama forced sleep.
     private static bool UpdatePrefix(
         object __instance,
         out int __state
@@ -337,7 +363,22 @@ internal static class AutomatePatcher
         return allowed;
     }
 
-    private static void MachineGroupPostfix(bool __state)
+    // Tandai kelompok yang benar-benar berhasil mengeluarkan produk.
+    private static void TryPushOutputPostfix(
+        object __instance,
+        bool __result
+    )
+    {
+        if (!__result)
+            return;
+
+        GroupsWithOutput.Add(__instance);
+    }
+
+    private static void MachineGroupPostfix(
+        object __instance,
+        bool __state
+    )
     {
         if (!__state)
             return;
@@ -351,6 +392,18 @@ internal static class AutomatePatcher
             Interlocked.Exchange(
                 ref ProcessingDepth,
                 0
+            );
+
+            depth = 0;
+        }
+
+        // Hanya jalankan merger jika ada output yang berhasil
+        // dipindahkan oleh kelompok mesin ini.
+        if (GroupsWithOutput.Remove(__instance))
+        {
+            ChestStackMerger.MergeGroupContainers(
+                __instance,
+                Monitor
             );
         }
     }
