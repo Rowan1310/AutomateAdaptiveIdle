@@ -30,9 +30,7 @@ internal static class ChestStackMerger
 
             if (containersProperty?.GetValue(machineGroup)
                 is not IEnumerable containers)
-            {
                 return;
-            }
 
             HashSet<object> seenInventories =
                 new(ReferenceEqualityComparer.Instance);
@@ -47,6 +45,17 @@ internal static class ChestStackMerger
 
                 Type containerType = container.GetType();
 
+                // Junimo Chest tidak pernah menjadi target Auto Merge.
+                PropertyInfo? junimoProperty =
+                    containerType.GetProperty(
+                        "IsJunimoChest",
+                        InstanceFlags
+                    );
+
+                if (junimoProperty?.GetValue(container) is bool isJunimo
+                    && isJunimo)
+                    continue;
+
                 PropertyInfo? inventoryProperty =
                     containerType.GetProperty(
                         "Inventory",
@@ -55,9 +64,7 @@ internal static class ChestStackMerger
 
                 if (inventoryProperty?.GetValue(container)
                     is not IList<Item?> inventory)
-                {
                     continue;
-                }
 
                 PropertyInfo? inventoryIdProperty =
                     containerType.GetProperty(
@@ -69,8 +76,6 @@ internal static class ChestStackMerger
                     inventoryIdProperty?.GetValue(container)
                     ?? inventory;
 
-                // Hindari memproses inventaris Junimo Chest
-                // yang sama lebih dari satu kali.
                 if (!seenInventories.Add(inventoryId))
                     continue;
 
@@ -85,14 +90,13 @@ internal static class ChestStackMerger
             {
                 monitor?.Log(
                     $"Auto-merged {movedItems} item(s) across " +
-                    $"{mergedStacks} stack(s) in an Automate-connected storage group.",
+                    $"{mergedStacks} stack(s) in an active Automate storage group.",
                     LogLevel.Trace
                 );
             }
         }
         catch (Exception ex)
         {
-            // Jangan sampai kegagalan merger menghentikan Automate.
             monitor?.Log(
                 "Chest stack merge failed; Automate will continue normally.\n"
                 + ex,
@@ -130,12 +134,10 @@ internal static class ChestStackMerger
                 if (source is null || source.Stack <= 0)
                     continue;
 
-                // Gunakan aturan kompatibilitas asli Stardew Valley.
                 if (!target.canStackWith(source))
                     continue;
 
-                int availableSpace =
-                    maxStack - target.Stack;
+                int availableSpace = maxStack - target.Stack;
 
                 if (availableSpace <= 0)
                     break;
@@ -154,7 +156,6 @@ internal static class ChestStackMerger
                 movedItems += amountToMove;
                 mergedStacks++;
 
-                // Slot sumber dikosongkan jika sudah habis.
                 if (source.Stack <= 0)
                     inventory[sourceIndex] = null;
 
