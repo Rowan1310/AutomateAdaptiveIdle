@@ -15,6 +15,9 @@ internal static class AutomatePatcher
     private static IMonitor? Monitor;
     private static FieldInfo? CountdownField;
 
+    // Predicate dari ModEntry untuk memeriksa mesin pantauan AAI.
+    private static Func<object, bool>? IsMonitoredMachine;
+
     private static int AwakeTicksRemaining;
     private static int WakeGeneration;
     private static int LastAppliedWakeGeneration;
@@ -25,6 +28,7 @@ internal static class AutomatePatcher
 
     private static bool IsPatched;
 
+    // Grup yang memiliki output berhasil dari mesin pantauan AAI.
     private static readonly HashSet<object> GroupsWithOutput =
         new(ReferenceEqualityComparer.Instance);
 
@@ -35,6 +39,13 @@ internal static class AutomatePatcher
 
     internal static bool IsProcessing =>
         Volatile.Read(ref ProcessingDepth) > 0;
+
+    internal static void SetMonitoredMachinePredicate(
+        Func<object, bool> predicate
+    )
+    {
+        IsMonitoredMachine = predicate;
+    }
 
     public static void Apply(Harmony harmony, IMonitor monitor)
     {
@@ -63,19 +74,23 @@ internal static class AutomatePatcher
             }
 
             MethodInfo? updateMethod = AccessTools.Method(
-                automateType, "OnUpdateTicked"
+                automateType,
+                "OnUpdateTicked"
             );
 
             MethodInfo? groupMethod = AccessTools.Method(
-                machineGroupType, "Automate"
+                machineGroupType,
+                "Automate"
             );
 
             MethodInfo? pushOutputMethod = AccessTools.Method(
-                machineGroupType, "TryPushOutput"
+                machineGroupType,
+                "TryPushOutput"
             );
 
             FieldInfo? countdownField = AccessTools.Field(
-                automateType, "AutomateCountdown"
+                automateType,
+                "AutomateCountdown"
             );
 
             if (updateMethod == null ||
@@ -148,7 +163,7 @@ internal static class AutomatePatcher
             IsPatched = true;
 
             monitor.Log(
-                "AAI patches installed. Auto Merge queue enabled; Junimo Chests excluded.",
+                "AAI patches installed. Auto Merge is restricted to monitored machine output; Junimo Chests excluded.",
                 LogLevel.Info
             );
         }
@@ -167,7 +182,10 @@ internal static class AutomatePatcher
 
             IsPatched = false;
 
-            monitor.Log($"Patch failed:\n{ex}", LogLevel.Error);
+            monitor.Log(
+                $"Patch failed:\n{ex}",
+                LogLevel.Error
+            );
         }
     }
 
@@ -178,13 +196,20 @@ internal static class AutomatePatcher
 
         if (Volatile.Read(ref NormalScheduleActive) == 1 ||
             Volatile.Read(ref ForcedSleepActive) == 1)
+        {
             return;
+        }
 
         Interlocked.Increment(ref WakeGeneration);
 
         Interlocked.Exchange(
             ref AwakeTicksRemaining,
             AwakeDurationTicks
+        );
+
+        Monitor?.Log(
+            $"AAI Wake: {reason}",
+            LogLevel.Trace
         );
     }
 
@@ -211,6 +236,11 @@ internal static class AutomatePatcher
                 ref LastAppliedWakeGeneration,
                 Volatile.Read(ref WakeGeneration)
             );
+
+            // Jangan biarkan antrean merge berjalan selama cutscene.
+            GroupsWithOutput.Clear();
+            PendingMergeGroups.Clear();
+            QueuedMergeGroups.Clear();
         }
     }
 
@@ -279,12 +309,14 @@ internal static class AutomatePatcher
 
     private static void UpdatePostfix(int __state)
     {
-        // Satu grup saja diproses setelah siklus Automate selesai.
+        // Proses maksimal satu grup per siklus Automate.
         ProcessOnePendingMerge();
 
         if (Volatile.Read(ref ForcedSleepActive) == 1 ||
             Volatile.Read(ref NormalScheduleActive) == 1)
+        {
             return;
+        }
 
         if (Volatile.Read(ref WakeGeneration) != __state)
             return;
@@ -326,13 +358,47 @@ internal static class AutomatePatcher
         return allowed;
     }
 
+    // Parameter __0 adalah argumen pertama TryPushOutput,
+    // yaitu IMachine yang sedang mengeluarkan hasil.
     private static void TryPushOutputPostfix(
         object __instance,
+        object __0,
         bool __result
     )
     {
-        if (__result)
-            GroupsWithOutput.Add(__instance);
+        if (!__result)
+            return;
+
+        Func<object, bool>? predicate = IsMonitoredMachine;
+
+        if (predicate is null)
+            return;
+
+        bool isMonitored;
+
+        try
+        {
+            isMonitored = predicate(__0);
+        }
+        catch (Exception ex)
+        {
+            Monitor?.Log(
+                $"AAI could not verify machine output:\n{ex}",
+                LogLevel.Warn
+            );
+
+            return;
+        }
+
+        if (!isMonitored)
+            return;
+
+        GroupsWithOutput.Add(__instance);
+
+        Monitor?.Log(
+            "Monitored machine output accepted; Auto Merge group queued after Automate completes.",
+            LogLevel.Trace
+        );
     }
 
     private static void MachineGroupPostfix(
@@ -348,7 +414,7 @@ internal static class AutomatePatcher
         if (depth < 0)
             Interlocked.Exchange(ref ProcessingDepth, 0);
 
-        // Hanya grup aktif dengan output berhasil yang masuk antrean.
+        // Hanya grup yang mengeluarkan output dari mesin pantauan AAI.
         if (!GroupsWithOutput.Remove(__instance))
             return;
 
@@ -358,7 +424,6 @@ internal static class AutomatePatcher
 
     private static void ProcessOnePendingMerge()
     {
-        // Jangan menjalankan Auto Merge ketika cutscene/minigame aktif.
         if (Volatile.Read(ref ForcedSleepActive) == 1)
             return;
 
