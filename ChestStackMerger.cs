@@ -45,7 +45,7 @@ internal static class ChestStackMerger
 
                 Type containerType = container.GetType();
 
-                // Junimo Chest tidak pernah menjadi target Auto Merge.
+                // Junimo Chest tidak pernah menjadi target.
                 PropertyInfo? junimoProperty =
                     containerType.GetProperty(
                         "IsJunimoChest",
