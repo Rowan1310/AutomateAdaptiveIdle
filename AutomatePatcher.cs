@@ -1,6 +1,5 @@
 
 using System;
-using System.Collections.Generic;
 using System.Reflection;
 using System.Threading;
 using HarmonyLib;
@@ -24,11 +23,6 @@ internal static class AutomatePatcher
     private static int ForcedSleepActive;
 
     private static bool IsPatched;
-
-    private static readonly Queue<object> PendingMergeGroups = new();
-
-    private static readonly HashSet<object> QueuedMergeGroups =
-        new(ReferenceEqualityComparer.Instance);
 
     internal static bool IsProcessing =>
         Volatile.Read(ref ProcessingDepth) > 0;
@@ -128,13 +122,10 @@ internal static class AutomatePatcher
             Interlocked.Exchange(ref NormalScheduleActive, 0);
             Interlocked.Exchange(ref ForcedSleepActive, 0);
 
-            PendingMergeGroups.Clear();
-            QueuedMergeGroups.Clear();
-
             IsPatched = true;
 
             monitor.Log(
-                "AAI patches installed. Wake and Auto Merge are triggered by monitored machine minutesUntilReady completion. Junimo Chests excluded from Auto Merge.",
+                "AAI patches installed. Completed monitored machine groups are Auto Merged immediately after Automate processes them. Junimo Chests excluded.",
                 LogLevel.Info
             );
         }
@@ -146,9 +137,6 @@ internal static class AutomatePatcher
             Interlocked.Exchange(ref ProcessingDepth, 0);
             Interlocked.Exchange(ref NormalScheduleActive, 0);
             Interlocked.Exchange(ref ForcedSleepActive, 0);
-
-            PendingMergeGroups.Clear();
-            QueuedMergeGroups.Clear();
 
             IsPatched = false;
 
@@ -206,9 +194,6 @@ internal static class AutomatePatcher
                 ref LastAppliedWakeGeneration,
                 Volatile.Read(ref WakeGeneration)
             );
-
-            PendingMergeGroups.Clear();
-            QueuedMergeGroups.Clear();
         }
     }
 
@@ -278,8 +263,6 @@ internal static class AutomatePatcher
 
     private static void UpdatePostfix(int __state)
     {
-        ProcessOnePendingMerge();
-
         if (Volatile.Read(ref ForcedSleepActive) == 1 ||
             Volatile.Read(ref NormalScheduleActive) == 1)
         {
@@ -339,8 +322,8 @@ internal static class AutomatePatcher
         if (depth < 0)
             Interlocked.Exchange(ref ProcessingDepth, 0);
 
-        // Periksa apakah grup ini berisi mesin yang selesai
-        // berdasarkan minutesUntilReady.
+        // Merge langsung setelah grup Automate yang cocok selesai diproses.
+        // Tidak ada antrean grup atau penjadwalan merge tahap kedua.
         bool hasCompletedMonitoredMachine =
             ModEntry.Instance.TryConsumePendingAutoMergeMachineGroup(
                 __instance
@@ -349,35 +332,14 @@ internal static class AutomatePatcher
         if (!hasCompletedMonitoredMachine)
             return;
 
-        if (QueuedMergeGroups.Add(__instance))
-        {
-            PendingMergeGroups.Enqueue(__instance);
-
-            Monitor?.Log(
-                "AAI Auto Merge: completed monitored machine group queued.",
-                LogLevel.Trace
-            );
-        }
-    }
-
-    private static void ProcessOnePendingMerge()
-    {
-        if (Volatile.Read(ref ForcedSleepActive) == 1 ||
-            Volatile.Read(ref NormalScheduleActive) == 1)
-        {
-            return;
-        }
-
-        if (PendingMergeGroups.Count == 0)
-            return;
-
-        object machineGroup = PendingMergeGroups.Dequeue();
-
-        QueuedMergeGroups.Remove(machineGroup);
-
         ChestStackMerger.MergeGroupContainers(
-            machineGroup,
+            __instance,
             Monitor
+        );
+
+        Monitor?.Log(
+            "AAI Auto Merge: merged containers in the completed machine group.",
+            LogLevel.Trace
         );
     }
 }
