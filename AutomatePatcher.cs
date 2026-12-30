@@ -9,7 +9,7 @@ using StardewModdingAPI;
 using StardewValley;
 using SObject = StardewValley.Object;
 
-namespace Rowan1310.StardewAdaptiveIdle;
+namespace Rowan1310.AutomateAdaptiveIdle;
 
 internal static class AutomatePatcher
 {
