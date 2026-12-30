@@ -509,50 +509,6 @@ internal sealed class ModEntry : Mod
         );
     }
 
-    // Dipanggil AutomatePatcher saat membangun cache grup.
-    // Mesin dicocokkan menggunakan lokasi dan tile yang tepat.
-    internal bool TryGetObservedMachineInArea(
-        GameLocation location,
-        int x,
-        int y,
-        int width,
-        int height,
-        out SObject? machine
-    )
-    {
-        machine = null;
-
-        if (width <= 0 || height <= 0)
-            return false;
-
-        foreach (KeyValuePair<SObject, GameLocation> pair
-            in ObservedMachineLocations)
-        {
-            if (!ReferenceEquals(pair.Value, location))
-                continue;
-
-            SObject candidate = pair.Key;
-
-            if (!ObservedMachines.Contains(candidate))
-                continue;
-
-            var tile = candidate.TileLocation;
-
-            if (tile.X < x ||
-                tile.X >= x + width ||
-                tile.Y < y ||
-                tile.Y >= y + height)
-            {
-                continue;
-            }
-
-            machine = candidate;
-            return true;
-        }
-
-        return false;
-    }
-
     private static void OnMinutesUntilReadyChanged(
         NetIntDelta field,
         int oldValue,
@@ -575,11 +531,30 @@ internal sealed class ModEntry : Mod
             return;
         }
 
-        // Wake dan Auto Stack Merge dipicu oleh transisi yang sama.
+        // Pastikan lokasi mesin juga ditemukan.
+        if (!instance.ObservedMachineLocations.TryGetValue(
+            machine,
+            out GameLocation? location
+        ))
+        {
+            instance.Monitor.Log(
+                $"AAI Auto Stack Merge: location not found for completed machine '{machine.Name}'.",
+                LogLevel.Warn
+            );
+
+            instance.ScheduleWake("MachineReady");
+            return;
+        }
+
+        // Wake tetap dipicu oleh transisi produksi yang sama.
         instance.ScheduleWake("MachineReady");
 
-        // Merge langsung dijalankan. Tidak menggunakan pending.
-        AutomatePatcher.AutoMergeCompletedMachine(machine);
+        // Pencarian grup dilakukan langsung saat mesin selesai.
+        // Tidak ada cache MachineGroup atau pending queue.
+        AutomatePatcher.AutoMergeCompletedMachine(
+            machine,
+            location
+        );
 
         instance.Monitor.Log(
             $"AAI: monitored machine finished production: {machine.Name}. Wake and Auto Stack Merge triggered.",
