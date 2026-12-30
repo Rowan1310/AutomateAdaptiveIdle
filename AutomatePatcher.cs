@@ -26,7 +26,6 @@ internal static class AutomatePatcher
     private static int NormalScheduleActive;
     private static int ForcedSleepActive;
 
-    // Cache pemetaan mesin AAI ke grup Automate.
     private static readonly Dictionary<SObject, object> MachineGroups =
         new(ReferenceEqualityComparer.Instance);
 
@@ -58,7 +57,6 @@ internal static class AutomatePatcher
                     "Automate types not found. Patch was not installed.",
                     LogLevel.Warn
                 );
-
                 return;
             }
 
@@ -85,7 +83,6 @@ internal static class AutomatePatcher
                     "Required Automate members not found. AAI patches were not installed.",
                     LogLevel.Warn
                 );
-
                 return;
             }
 
@@ -95,6 +92,12 @@ internal static class AutomatePatcher
                     AccessTools.Method(
                         typeof(AutomatePatcher),
                         nameof(MachineGroupPrefix)
+                    )!
+                ),
+                postfix: new HarmonyMethod(
+                    AccessTools.Method(
+                        typeof(AutomatePatcher),
+                        nameof(MachineGroupPostfix)
                     )!
                 )
             );
@@ -125,7 +128,6 @@ internal static class AutomatePatcher
             Interlocked.Exchange(ref ForcedSleepActive, 0);
 
             MachineGroups.Clear();
-
             IsPatched = true;
 
             monitor.Log(
@@ -159,9 +161,7 @@ internal static class AutomatePatcher
 
         if (Volatile.Read(ref NormalScheduleActive) == 1 ||
             Volatile.Read(ref ForcedSleepActive) == 1)
-        {
             return;
-        }
 
         Interlocked.Increment(ref WakeGeneration);
 
@@ -270,9 +270,7 @@ internal static class AutomatePatcher
     {
         if (Volatile.Read(ref ForcedSleepActive) == 1 ||
             Volatile.Read(ref NormalScheduleActive) == 1)
-        {
             return;
-        }
 
         if (Volatile.Read(ref WakeGeneration) != __state)
             return;
@@ -290,12 +288,14 @@ internal static class AutomatePatcher
             Interlocked.Exchange(ref AwakeTicksRemaining, 0);
     }
 
-    // Cache grup dilakukan sebelum keputusan sleep.
-    // Dengan demikian pemetaan tetap diperbarui ketika AAI tidur.
     private static bool MachineGroupPrefix(
-        object __instance
+        object __instance,
+        out bool __state
     )
     {
+        __state = false;
+
+        // Cache grup tetap diperbarui sebelum keputusan sleep.
         CacheMachineGroup(__instance);
 
         if (Volatile.Read(ref ForcedSleepActive) == 1)
@@ -309,10 +309,23 @@ internal static class AutomatePatcher
 
         bool allowed = normalSchedule || awake;
 
+        __state = allowed;
+
         if (allowed)
             Interlocked.Increment(ref ProcessingDepth);
 
         return allowed;
+    }
+
+    private static void MachineGroupPostfix(bool __state)
+    {
+        if (!__state)
+            return;
+
+        int depth = Interlocked.Decrement(ref ProcessingDepth);
+
+        if (depth < 0)
+            Interlocked.Exchange(ref ProcessingDepth, 0);
     }
 
     private static void CacheMachineGroup(object machineGroup)
@@ -329,9 +342,7 @@ internal static class AutomatePatcher
 
             if (machinesProperty?.GetValue(machineGroup)
                 is not IEnumerable machines)
-            {
                 return;
-            }
 
             foreach (object? automateMachine in machines)
             {
@@ -358,9 +369,7 @@ internal static class AutomatePatcher
 
                 if (locationProperty?.GetValue(automateMachine)
                     is not GameLocation location)
-                {
                     continue;
-                }
 
                 object? tileArea =
                     tileAreaProperty?.GetValue(automateMachine);
@@ -415,15 +424,12 @@ internal static class AutomatePatcher
             : 0;
     }
 
-    // Dipanggil langsung dari callback minutesUntilReady.
     internal static void AutoMergeCompletedMachine(SObject machine)
     {
         if (!IsPatched ||
             Volatile.Read(ref NormalScheduleActive) == 1 ||
             Volatile.Read(ref ForcedSleepActive) == 1)
-        {
             return;
-        }
 
         if (!MachineGroups.TryGetValue(
             machine,
@@ -434,10 +440,10 @@ internal static class AutomatePatcher
                 $"AAI Auto Stack Merge: no cached Automate group found for completed machine '{machine.Name}'.",
                 LogLevel.Trace
             );
-
             return;
         }
 
+        // Eksekusi merger langsung dari event produksi.
         ChestStackMerger.MergeGroupContainers(
             machineGroup,
             Monitor
