@@ -1,4 +1,3 @@
-
 using System;
 using System.Collections.Generic;
 using System.Reflection;
@@ -15,7 +14,6 @@ internal static class AutomatePatcher
     private static IMonitor? Monitor;
     private static FieldInfo? CountdownField;
 
-    // Predicate dari ModEntry untuk memeriksa mesin pantauan AAI.
     private static Func<object, bool>? IsMonitoredMachine;
 
     private static int AwakeTicksRemaining;
@@ -28,7 +26,7 @@ internal static class AutomatePatcher
 
     private static bool IsPatched;
 
-    // Grup yang memiliki output berhasil dari mesin pantauan AAI.
+    // Grup yang menghasilkan output dari mesin pantauan AAI.
     private static readonly HashSet<object> GroupsWithOutput =
         new(ReferenceEqualityComparer.Instance);
 
@@ -70,6 +68,7 @@ internal static class AutomatePatcher
                     "Automate types not found. Patch was not installed.",
                     LogLevel.Warn
                 );
+
                 return;
             }
 
@@ -102,6 +101,7 @@ internal static class AutomatePatcher
                     "Required Automate members not found. AAI patches were not installed.",
                     LogLevel.Warn
                 );
+
                 return;
             }
 
@@ -237,7 +237,6 @@ internal static class AutomatePatcher
                 Volatile.Read(ref WakeGeneration)
             );
 
-            // Jangan biarkan antrean merge berjalan selama cutscene.
             GroupsWithOutput.Clear();
             PendingMergeGroups.Clear();
             QueuedMergeGroups.Clear();
@@ -273,6 +272,7 @@ internal static class AutomatePatcher
     )
     {
         int generation = Volatile.Read(ref WakeGeneration);
+
         __state = generation;
 
         if (Volatile.Read(ref ForcedSleepActive) == 1)
@@ -309,7 +309,6 @@ internal static class AutomatePatcher
 
     private static void UpdatePostfix(int __state)
     {
-        // Proses maksimal satu grup per siklus Automate.
         ProcessOnePendingMerge();
 
         if (Volatile.Read(ref ForcedSleepActive) == 1 ||
@@ -358,8 +357,13 @@ internal static class AutomatePatcher
         return allowed;
     }
 
-    // Parameter __0 adalah argumen pertama TryPushOutput,
-    // yaitu IMachine yang sedang mengeluarkan hasil.
+    // Dipanggil setelah TryPushOutput berhasil.
+    //
+    // __0 = IMachine
+    // __result = keberhasilan output
+    //
+    // Hanya mesin pantauan AAI yang diteruskan
+    // ke sistem Auto Merge.
     private static void TryPushOutputPostfix(
         object __instance,
         object __0,
@@ -393,6 +397,11 @@ internal static class AutomatePatcher
         if (!isMonitored)
             return;
 
+        // Wake sekaligus mencatat alasan output mesin.
+        ModEntry.Instance.NotifyMonitoredMachineOutput();
+
+        // Tandai grup ini untuk Auto Merge setelah
+        // MachineGroup.Automate selesai diproses.
         GroupsWithOutput.Add(__instance);
 
         Monitor?.Log(
@@ -414,12 +423,20 @@ internal static class AutomatePatcher
         if (depth < 0)
             Interlocked.Exchange(ref ProcessingDepth, 0);
 
-        // Hanya grup yang mengeluarkan output dari mesin pantauan AAI.
+        // Grup hanya masuk antrean jika ada output
+        // dari mesin yang dipantau AAI.
         if (!GroupsWithOutput.Remove(__instance))
             return;
 
         if (QueuedMergeGroups.Add(__instance))
+        {
             PendingMergeGroups.Enqueue(__instance);
+
+            Monitor?.Log(
+                "AAI Auto Merge: monitored machine group queued.",
+                LogLevel.Trace
+            );
+        }
     }
 
     private static void ProcessOnePendingMerge()
