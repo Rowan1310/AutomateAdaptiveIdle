@@ -1,9 +1,13 @@
 
 using System;
+using System.Collections;
+using System.Collections.Generic;
 using System.Reflection;
 using System.Threading;
 using HarmonyLib;
 using StardewModdingAPI;
+using StardewValley;
+using SObject = StardewValley.Object;
 
 namespace Rowan1310.AutomateAdaptiveIdle;
 
@@ -21,6 +25,10 @@ internal static class AutomatePatcher
     private static int ProcessingDepth;
     private static int NormalScheduleActive;
     private static int ForcedSleepActive;
+
+    // Cache pemetaan mesin AAI ke grup Automate.
+    private static readonly Dictionary<SObject, object> MachineGroups =
+        new(ReferenceEqualityComparer.Instance);
 
     private static bool IsPatched;
 
@@ -88,12 +96,6 @@ internal static class AutomatePatcher
                         typeof(AutomatePatcher),
                         nameof(MachineGroupPrefix)
                     )!
-                ),
-                postfix: new HarmonyMethod(
-                    AccessTools.Method(
-                        typeof(AutomatePatcher),
-                        nameof(MachineGroupPostfix)
-                    )!
                 )
             );
 
@@ -122,10 +124,12 @@ internal static class AutomatePatcher
             Interlocked.Exchange(ref NormalScheduleActive, 0);
             Interlocked.Exchange(ref ForcedSleepActive, 0);
 
+            MachineGroups.Clear();
+
             IsPatched = true;
 
             monitor.Log(
-                "AAI patches installed. Completed monitored machine groups are Auto Merged immediately after Automate processes them. Junimo Chests excluded.",
+                "AAI patches installed. Auto Stack Merge is triggered directly by monitored machine completion. Junimo Chests excluded.",
                 LogLevel.Info
             );
         }
@@ -138,6 +142,7 @@ internal static class AutomatePatcher
             Interlocked.Exchange(ref NormalScheduleActive, 0);
             Interlocked.Exchange(ref ForcedSleepActive, 0);
 
+            MachineGroups.Clear();
             IsPatched = false;
 
             monitor.Log(
@@ -285,13 +290,16 @@ internal static class AutomatePatcher
             Interlocked.Exchange(ref AwakeTicksRemaining, 0);
     }
 
-    private static bool MachineGroupPrefix(out bool __state)
+    // Cache grup dilakukan sebelum keputusan sleep.
+    // Dengan demikian pemetaan tetap diperbarui ketika AAI tidur.
+    private static bool MachineGroupPrefix(
+        object __instance
+    )
     {
+        CacheMachineGroup(__instance);
+
         if (Volatile.Read(ref ForcedSleepActive) == 1)
-        {
-            __state = false;
             return false;
-        }
 
         bool normalSchedule =
             Volatile.Read(ref NormalScheduleActive) == 1;
@@ -301,44 +309,142 @@ internal static class AutomatePatcher
 
         bool allowed = normalSchedule || awake;
 
-        __state = allowed;
-
         if (allowed)
             Interlocked.Increment(ref ProcessingDepth);
 
         return allowed;
     }
 
-    private static void MachineGroupPostfix(
-        object __instance,
-        bool __state
+    private static void CacheMachineGroup(object machineGroup)
+    {
+        try
+        {
+            PropertyInfo? machinesProperty =
+                machineGroup.GetType().GetProperty(
+                    "Machines",
+                    BindingFlags.Instance |
+                    BindingFlags.Public |
+                    BindingFlags.NonPublic
+                );
+
+            if (machinesProperty?.GetValue(machineGroup)
+                is not IEnumerable machines)
+            {
+                return;
+            }
+
+            foreach (object? automateMachine in machines)
+            {
+                if (automateMachine is null)
+                    continue;
+
+                Type machineType = automateMachine.GetType();
+
+                PropertyInfo? locationProperty =
+                    machineType.GetProperty(
+                        "Location",
+                        BindingFlags.Instance |
+                        BindingFlags.Public |
+                        BindingFlags.NonPublic
+                    );
+
+                PropertyInfo? tileAreaProperty =
+                    machineType.GetProperty(
+                        "TileArea",
+                        BindingFlags.Instance |
+                        BindingFlags.Public |
+                        BindingFlags.NonPublic
+                    );
+
+                if (locationProperty?.GetValue(automateMachine)
+                    is not GameLocation location)
+                {
+                    continue;
+                }
+
+                object? tileArea =
+                    tileAreaProperty?.GetValue(automateMachine);
+
+                if (tileArea is null)
+                    continue;
+
+                Type areaType = tileArea.GetType();
+
+                int x = ReadIntProperty(areaType, tileArea, "X");
+                int y = ReadIntProperty(areaType, tileArea, "Y");
+                int width = ReadIntProperty(areaType, tileArea, "Width");
+                int height = ReadIntProperty(areaType, tileArea, "Height");
+
+                if (ModEntry.Instance.TryGetObservedMachineInArea(
+                    location,
+                    x,
+                    y,
+                    width,
+                    height,
+                    out SObject? machine
+                ) && machine is not null)
+                {
+                    MachineGroups[machine] = machineGroup;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Monitor?.Log(
+                $"AAI could not cache an Automate machine group:\n{ex}",
+                LogLevel.Warn
+            );
+        }
+    }
+
+    private static int ReadIntProperty(
+        Type type,
+        object instance,
+        string propertyName
     )
     {
-        if (!__state)
+        PropertyInfo? property = type.GetProperty(
+            propertyName,
+            BindingFlags.Instance |
+            BindingFlags.Public |
+            BindingFlags.NonPublic
+        );
+
+        return property?.GetValue(instance) is int value
+            ? value
+            : 0;
+    }
+
+    // Dipanggil langsung dari callback minutesUntilReady.
+    internal static void AutoMergeCompletedMachine(SObject machine)
+    {
+        if (!IsPatched ||
+            Volatile.Read(ref NormalScheduleActive) == 1 ||
+            Volatile.Read(ref ForcedSleepActive) == 1)
+        {
             return;
+        }
 
-        int depth = Interlocked.Decrement(ref ProcessingDepth);
-
-        if (depth < 0)
-            Interlocked.Exchange(ref ProcessingDepth, 0);
-
-        // Merge langsung setelah grup Automate yang cocok selesai diproses.
-        // Tidak ada antrean grup atau penjadwalan merge tahap kedua.
-        bool hasCompletedMonitoredMachine =
-            ModEntry.Instance.TryConsumePendingAutoMergeMachineGroup(
-                __instance
+        if (!MachineGroups.TryGetValue(
+            machine,
+            out object? machineGroup
+        ))
+        {
+            Monitor?.Log(
+                $"AAI Auto Stack Merge: no cached Automate group found for completed machine '{machine.Name}'.",
+                LogLevel.Trace
             );
 
-        if (!hasCompletedMonitoredMachine)
             return;
+        }
 
         ChestStackMerger.MergeGroupContainers(
-            __instance,
+            machineGroup,
             Monitor
         );
 
         Monitor?.Log(
-            "AAI Auto Merge: merged containers in the completed machine group.",
+            $"AAI Auto Stack Merge: triggered directly by completed machine '{machine.Name}'.",
             LogLevel.Trace
         );
     }
