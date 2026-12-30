@@ -302,6 +302,13 @@ internal sealed class ModEntry : Mod
         WakeQuietTicksRemaining = EventQuietTicks;
     }
 
+    // Dipanggil oleh AutomatePatcher setelah output
+    // mesin yang dipantau berhasil diterima.
+    internal void NotifyMonitoredMachineOutput()
+    {
+        ScheduleWake("MonitoredMachineOutput");
+    }
+
     private void UpdateForcedActivityState()
     {
         bool forcedSleep =
@@ -571,17 +578,21 @@ internal sealed class ModEntry : Mod
             if (areaHeight <= 0)
                 areaHeight = 1;
 
-            foreach (var pair in location.Objects)
+            // location.Objects menghasilkan Object secara langsung
+            // ketika diiterasi melalui Values.
+            foreach (SObject obj in location.Objects.Values)
             {
-                if (pair.Key.X < areaX ||
-                    pair.Key.X >= areaX + areaWidth ||
-                    pair.Key.Y < areaY ||
-                    pair.Key.Y >= areaY + areaHeight)
+                var tile = obj.TileLocation;
+
+                if (tile.X < areaX ||
+                    tile.X >= areaX + areaWidth ||
+                    tile.Y < areaY ||
+                    tile.Y >= areaY + areaHeight)
                 {
                     continue;
                 }
 
-                if (IsMonitoredMachine(pair.Value))
+                if (IsMonitoredMachine(obj))
                     return true;
             }
         }
