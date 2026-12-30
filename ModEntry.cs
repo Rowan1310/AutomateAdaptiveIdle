@@ -34,13 +34,8 @@ internal sealed class ModEntry : Mod
     private readonly Dictionary<SObject, GameLocation>
         ObservedMachineLocations = new();
 
-    // Memetakan field minutesUntilReady ke objek mesin.
     private readonly Dictionary<NetIntDelta, SObject>
         ObservedMachineFields = new();
-
-    // Mesin yang selesai produksi dan menunggu grup Automate
-    // yang sesuai untuk diproses Auto Merge.
-    private readonly HashSet<SObject> PendingAutoMergeMachines = new();
 
     private readonly HashSet<string> PendingWakeReasons =
         new(StringComparer.Ordinal);
@@ -102,10 +97,7 @@ internal sealed class ModEntry : Mod
         if (!Config.Enabled)
             return;
 
-        AutomatePatcher.Apply(
-            HarmonyInstance!,
-            Monitor
-        );
+        AutomatePatcher.Apply(HarmonyInstance!, Monitor);
     }
 
     private void OnSaveLoaded(
@@ -123,9 +115,7 @@ internal sealed class ModEntry : Mod
 
         UpdateForcedActivityState();
 
-        AutomatePatcher.SetNormalSchedule(
-            LastNormalModeState
-        );
+        AutomatePatcher.SetNormalSchedule(LastNormalModeState);
 
         RefreshMachineSubscriptions();
 
@@ -392,9 +382,7 @@ internal sealed class ModEntry : Mod
                 PendingWakeReasons.Clear();
                 WakeQuietTicksRemaining = 0;
 
-                AutomatePatcher.Wake(
-                    $"Batched[{reasons}]"
-                );
+                AutomatePatcher.Wake($"Batched[{reasons}]");
             }
         }
     }
@@ -485,10 +473,6 @@ internal sealed class ModEntry : Mod
         ObservedMachineLocations.Clear();
         ObservedMachineFields.Clear();
 
-        // Bersihkan mesin pending yang sudah tidak ada
-        // dalam daftar observasi.
-        PendingAutoMergeMachines.Clear();
-
         foreach (GameLocation location in Game1.locations)
         {
             foreach (SObject obj in location.Objects.Values)
@@ -525,6 +509,50 @@ internal sealed class ModEntry : Mod
         );
     }
 
+    // Dipanggil AutomatePatcher saat membangun cache grup.
+    // Mesin dicocokkan menggunakan lokasi dan tile yang tepat.
+    internal bool TryGetObservedMachineInArea(
+        GameLocation location,
+        int x,
+        int y,
+        int width,
+        int height,
+        out SObject? machine
+    )
+    {
+        machine = null;
+
+        if (width <= 0 || height <= 0)
+            return false;
+
+        foreach (KeyValuePair<SObject, GameLocation> pair
+            in ObservedMachineLocations)
+        {
+            if (!ReferenceEquals(pair.Value, location))
+                continue;
+
+            SObject candidate = pair.Key;
+
+            if (!ObservedMachines.Contains(candidate))
+                continue;
+
+            var tile = candidate.TileLocation;
+
+            if (tile.X < x ||
+                tile.X >= x + width ||
+                tile.Y < y ||
+                tile.Y >= y + height)
+            {
+                continue;
+            }
+
+            machine = candidate;
+            return true;
+        }
+
+        return false;
+    }
+
     private static void OnMinutesUntilReadyChanged(
         NetIntDelta field,
         int oldValue,
@@ -547,185 +575,16 @@ internal sealed class ModEntry : Mod
             return;
         }
 
-        // Satu perubahan menjadi sumber Wake dan Auto Merge.
-        instance.PendingAutoMergeMachines.Add(machine);
+        // Wake dan Auto Stack Merge dipicu oleh transisi yang sama.
         instance.ScheduleWake("MachineReady");
 
+        // Merge langsung dijalankan. Tidak menggunakan pending.
+        AutomatePatcher.AutoMergeCompletedMachine(machine);
+
         instance.Monitor.Log(
-            $"AAI: monitored machine finished production: {machine.Name}. Wake and Auto Merge queued.",
+            $"AAI: monitored machine finished production: {machine.Name}. Wake and Auto Stack Merge triggered.",
             LogLevel.Trace
         );
-    }
-
-    // Dipanggil setelah MachineGroup.Automate selesai.
-    // Grup hanya diterima jika mengandung mesin yang benar-benar
-    // tercatat selesai melalui minutesUntilReady.
-    internal bool TryConsumePendingAutoMergeMachineGroup(
-        object machineGroup
-    )
-    {
-        if (IsNormalModeActive || ForcedActivityActive)
-            return false;
-
-        try
-        {
-            PropertyInfo? machinesProperty =
-                machineGroup.GetType().GetProperty(
-                    "Machines",
-                    BindingFlags.Instance |
-                    BindingFlags.Public |
-                    BindingFlags.NonPublic
-                );
-
-            if (machinesProperty?.GetValue(machineGroup)
-                is not IEnumerable machines)
-            {
-                return false;
-            }
-
-            List<SObject> matchedMachines = new();
-
-            foreach (object? automateMachine in machines)
-            {
-                if (automateMachine is null)
-                    continue;
-
-                if (!TryGetAutomateMachineArea(
-                    automateMachine,
-                    out GameLocation? location,
-                    out int x,
-                    out int y,
-                    out int width,
-                    out int height
-                ))
-                {
-                    continue;
-                }
-
-                foreach (SObject pendingMachine
-                    in PendingAutoMergeMachines)
-                {
-                    if (!ObservedMachineLocations.TryGetValue(
-                        pendingMachine,
-                        out GameLocation? pendingLocation
-                    ))
-                    {
-                        continue;
-                    }
-
-                    if (!ReferenceEquals(location, pendingLocation))
-                        continue;
-
-                    var tile = pendingMachine.TileLocation;
-
-                    if (tile.X < x ||
-                        tile.X >= x + width ||
-                        tile.Y < y ||
-                        tile.Y >= y + height)
-                    {
-                        continue;
-                    }
-
-                    matchedMachines.Add(pendingMachine);
-                }
-            }
-
-            if (matchedMachines.Count == 0)
-                return false;
-
-            foreach (SObject machine in matchedMachines)
-                PendingAutoMergeMachines.Remove(machine);
-
-            Monitor.Log(
-                $"AAI: matched {matchedMachines.Count} completed monitored machine(s) to an Automate group. Auto Merge queued.",
-                LogLevel.Trace
-            );
-
-            return true;
-        }
-        catch (Exception ex)
-        {
-            Monitor.Log(
-                $"AAI could not match a completed machine to its Automate group:\n{ex}",
-                LogLevel.Warn
-            );
-
-            return false;
-        }
-    }
-
-    private static bool TryGetAutomateMachineArea(
-        object automateMachine,
-        out GameLocation? location,
-        out int x,
-        out int y,
-        out int width,
-        out int height
-    )
-    {
-        location = null;
-        x = 0;
-        y = 0;
-        width = 0;
-        height = 0;
-
-        Type type = automateMachine.GetType();
-
-        PropertyInfo? locationProperty = type.GetProperty(
-            "Location",
-            BindingFlags.Instance |
-            BindingFlags.Public |
-            BindingFlags.NonPublic
-        );
-
-        PropertyInfo? tileAreaProperty = type.GetProperty(
-            "TileArea",
-            BindingFlags.Instance |
-            BindingFlags.Public |
-            BindingFlags.NonPublic
-        );
-
-        if (locationProperty?.GetValue(automateMachine)
-            is not GameLocation foundLocation)
-        {
-            return false;
-        }
-
-        object? tileArea = tileAreaProperty?.GetValue(automateMachine);
-
-        if (tileArea is null)
-            return false;
-
-        Type areaType = tileArea.GetType();
-
-        x = ReadIntProperty(areaType, tileArea, "X");
-        y = ReadIntProperty(areaType, tileArea, "Y");
-        width = ReadIntProperty(areaType, tileArea, "Width");
-        height = ReadIntProperty(areaType, tileArea, "Height");
-
-        if (width <= 0 || height <= 0)
-            return false;
-
-        location = foundLocation;
-        return true;
-    }
-
-    private static int ReadIntProperty(
-        Type type,
-        object instance,
-        string propertyName
-    )
-    {
-        PropertyInfo? property = type.GetProperty(
-            propertyName,
-            BindingFlags.Instance |
-            BindingFlags.Public |
-            BindingFlags.NonPublic
-        );
-
-        return property?.GetValue(instance) is int value
-            ? value
-            : 0;
     }
 
     protected override void Dispose(bool disposing)
@@ -744,7 +603,6 @@ internal sealed class ModEntry : Mod
             ObservedMachines.Clear();
             ObservedMachineLocations.Clear();
             ObservedMachineFields.Clear();
-            PendingAutoMergeMachines.Clear();
             PendingWakeReasons.Clear();
 
             RefreshPending = false;
@@ -758,9 +616,7 @@ internal sealed class ModEntry : Mod
             AutomatePatcher.SetForcedSleep(false);
             AutomatePatcher.SetNormalSchedule(false);
 
-            HarmonyInstance?.UnpatchAll(
-                ModManifest.UniqueID
-            );
+            HarmonyInstance?.UnpatchAll(ModManifest.UniqueID);
         }
 
         base.Dispose(disposing);
