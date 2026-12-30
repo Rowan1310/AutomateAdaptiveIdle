@@ -9,7 +9,7 @@ using StardewModdingAPI;
 using StardewValley;
 using SObject = StardewValley.Object;
 
-namespace Rowan1310.AutomateAdaptiveIdle;
+namespace Rowan1310.StardewAdaptiveIdle;
 
 internal static class AutomatePatcher
 {
@@ -122,7 +122,6 @@ internal static class AutomatePatcher
             );
 
             CountdownField = countdownField;
-
             AutomateInstance = null;
 
             Interlocked.Exchange(ref AwakeTicksRemaining, 0);
@@ -135,7 +134,7 @@ internal static class AutomatePatcher
             IsPatched = true;
 
             monitor.Log(
-                "AAI patches installed. Auto Stack Merge will process all active Automate machine groups when a monitored machine finishes production. Junimo Chests excluded.",
+                "AAI patches installed. Auto Stack Merge will target only the active Automate group containing the completed monitored machine. Junimo Chests excluded.",
                 LogLevel.Info
             );
         }
@@ -234,8 +233,8 @@ internal static class AutomatePatcher
         out int __state
     )
     {
-        // Simpan instance Automate untuk mengambil MachineGroup
-        // aktif secara langsung ketika Auto Merge dipicu.
+        // Simpan instance Automate untuk mengambil grup aktif
+        // saat mesin selesai produksi.
         AutomateInstance = __instance;
 
         int generation = Volatile.Read(ref WakeGeneration);
@@ -333,7 +332,10 @@ internal static class AutomatePatcher
             Interlocked.Exchange(ref ProcessingDepth, 0);
     }
 
-    internal static void AutoMergeCompletedMachine(SObject machine)
+    internal static void AutoMergeCompletedMachine(
+        SObject machine,
+        GameLocation location
+    )
     {
         if (!IsPatched ||
             Volatile.Read(ref NormalScheduleActive) == 1 ||
@@ -347,19 +349,16 @@ internal static class AutomatePatcher
             if (automate == null)
             {
                 Monitor?.Log(
-                    "AAI Auto Stack Merge: Automate instance is not available.",
+                    "AAI Auto Stack Merge: Automate instance is not available yet.",
                     LogLevel.Trace
                 );
                 return;
             }
 
-            // Ambil MachineManager milik Automate.
-            FieldInfo? managerField = automate.GetType().GetField(
-                "MachineManager",
-                InstanceFlags
+            object? manager = ReadMember(
+                automate,
+                "MachineManager"
             );
-
-            object? manager = managerField?.GetValue(automate);
 
             if (manager == null)
             {
@@ -370,11 +369,14 @@ internal static class AutomatePatcher
                 return;
             }
 
-            // Ambil semua grup aktif, bukan hanya grup mesin pemicu.
-            MethodInfo? getGroupsMethod = manager.GetType().GetMethod(
-                "GetActiveMachineGroups",
-                InstanceFlags
-            );
+            MethodInfo? getGroupsMethod =
+                manager.GetType().GetMethod(
+                    "GetActiveMachineGroups",
+                    InstanceFlags,
+                    null,
+                    Type.EmptyTypes,
+                    null
+                );
 
             if (getGroupsMethod?.Invoke(manager, null)
                 is not IEnumerable groups)
@@ -386,23 +388,38 @@ internal static class AutomatePatcher
                 return;
             }
 
-            int groupsProcessed = 0;
+            List<object> matchingGroups = new();
+            int groupsChecked = 0;
 
             foreach (object? group in groups)
             {
                 if (group == null)
                     continue;
 
-                ChestStackMerger.MergeGroupContainers(
-                    group,
-                    Monitor
-                );
+                groupsChecked++;
 
-                groupsProcessed++;
+                if (GroupContainsMachine(group, machine, location))
+                    matchingGroups.Add(group);
             }
 
+            if (matchingGroups.Count != 1)
+            {
+                Monitor?.Log(
+                    $"AAI Auto Stack Merge: machine '{machine.Name}' at {location.Name} ({machine.TileLocation.X}, {machine.TileLocation.Y}); checked {groupsChecked} active group(s), found {matchingGroups.Count} matching group(s). Merge skipped.",
+                    matchingGroups.Count == 0
+                        ? LogLevel.Warn
+                        : LogLevel.Warn
+                );
+                return;
+            }
+
+            ChestStackMerger.MergeGroupContainers(
+                matchingGroups[0],
+                Monitor
+            );
+
             Monitor?.Log(
-                $"AAI Auto Stack Merge: machine '{machine.Name}' completed; processed {groupsProcessed} active Automate machine group(s).",
+                $"AAI Auto Stack Merge: machine '{machine.Name}' at {location.Name} ({machine.TileLocation.X}, {machine.TileLocation.Y}); matched exactly one active group among {groupsChecked} group(s).",
                 LogLevel.Trace
             );
         }
@@ -412,6 +429,133 @@ internal static class AutomatePatcher
                 $"AAI Auto Stack Merge failed for machine '{machine.Name}':\n{ex}",
                 LogLevel.Warn
             );
+        }
+    }
+
+    private static bool GroupContainsMachine(
+        object machineGroup,
+        SObject targetMachine,
+        GameLocation targetLocation
+    )
+    {
+        object? machinesValue = ReadMember(
+            machineGroup,
+            "Machines"
+        );
+
+        if (machinesValue is not IEnumerable machines)
+            return false;
+
+        foreach (object? wrapper in machines)
+        {
+            if (wrapper == null)
+                continue;
+
+            object? wrapperLocation = ReadMember(
+                wrapper,
+                "Location"
+            );
+
+            if (wrapperLocation is not GameLocation location)
+                continue;
+
+            if (!ReferenceEquals(location, targetLocation))
+                continue;
+
+            object? tileArea = ReadMember(
+                wrapper,
+                "TileArea"
+            );
+
+            if (tileArea == null)
+                continue;
+
+            int x = ReadIntMember(tileArea, "X");
+            int y = ReadIntMember(tileArea, "Y");
+            int width = ReadIntMember(tileArea, "Width");
+            int height = ReadIntMember(tileArea, "Height");
+
+            if (width <= 0 || height <= 0)
+                continue;
+
+            var tile = targetMachine.TileLocation;
+
+            if (tile.X < x ||
+                tile.X >= x + width ||
+                tile.Y < y ||
+                tile.Y >= y + height)
+                continue;
+
+            return true;
+        }
+
+        return false;
+    }
+
+    // Membaca property atau field dengan nama yang sama.
+    private static object? ReadMember(
+        object instance,
+        string memberName
+    )
+    {
+        Type type = instance.GetType();
+
+        PropertyInfo? property = type.GetProperty(
+            memberName,
+            InstanceFlags
+        );
+
+        if (property != null)
+        {
+            try
+            {
+                return property.GetValue(instance);
+            }
+            catch
+            {
+                // Lanjutkan mencoba field.
+            }
+        }
+
+        FieldInfo? field = type.GetField(
+            memberName,
+            InstanceFlags
+        );
+
+        if (field != null)
+        {
+            try
+            {
+                return field.GetValue(instance);
+            }
+            catch
+            {
+                // Anggota tidak dapat dibaca.
+            }
+        }
+
+        return null;
+    }
+
+    // Rectangle XNA/MonoGame menggunakan field untuk
+    // X, Y, Width, dan Height. Property tetap didukung.
+    private static int ReadIntMember(
+        object instance,
+        string memberName
+    )
+    {
+        object? value = ReadMember(instance, memberName);
+
+        if (value == null)
+            return 0;
+
+        try
+        {
+            return Convert.ToInt32(value);
+        }
+        catch
+        {
+            return 0;
         }
     }
 }
