@@ -1,3 +1,4 @@
+
 using System;
 using System.Collections.Generic;
 using System.Reflection;
@@ -14,8 +15,6 @@ internal static class AutomatePatcher
     private static IMonitor? Monitor;
     private static FieldInfo? CountdownField;
 
-    private static Func<object, bool>? IsMonitoredMachine;
-
     private static int AwakeTicksRemaining;
     private static int WakeGeneration;
     private static int LastAppliedWakeGeneration;
@@ -26,10 +25,6 @@ internal static class AutomatePatcher
 
     private static bool IsPatched;
 
-    // Grup yang menghasilkan output dari mesin pantauan AAI.
-    private static readonly HashSet<object> GroupsWithOutput =
-        new(ReferenceEqualityComparer.Instance);
-
     private static readonly Queue<object> PendingMergeGroups = new();
 
     private static readonly HashSet<object> QueuedMergeGroups =
@@ -37,13 +32,6 @@ internal static class AutomatePatcher
 
     internal static bool IsProcessing =>
         Volatile.Read(ref ProcessingDepth) > 0;
-
-    internal static void SetMonitoredMachinePredicate(
-        Func<object, bool> predicate
-    )
-    {
-        IsMonitoredMachine = predicate;
-    }
 
     public static void Apply(Harmony harmony, IMonitor monitor)
     {
@@ -82,11 +70,6 @@ internal static class AutomatePatcher
                 "Automate"
             );
 
-            MethodInfo? pushOutputMethod = AccessTools.Method(
-                machineGroupType,
-                "TryPushOutput"
-            );
-
             FieldInfo? countdownField = AccessTools.Field(
                 automateType,
                 "AutomateCountdown"
@@ -94,7 +77,6 @@ internal static class AutomatePatcher
 
             if (updateMethod == null ||
                 groupMethod == null ||
-                pushOutputMethod == null ||
                 countdownField == null)
             {
                 monitor.Log(
@@ -104,16 +86,6 @@ internal static class AutomatePatcher
 
                 return;
             }
-
-            harmony.Patch(
-                pushOutputMethod,
-                postfix: new HarmonyMethod(
-                    AccessTools.Method(
-                        typeof(AutomatePatcher),
-                        nameof(TryPushOutputPostfix)
-                    )!
-                )
-            );
 
             harmony.Patch(
                 groupMethod,
@@ -156,14 +128,13 @@ internal static class AutomatePatcher
             Interlocked.Exchange(ref NormalScheduleActive, 0);
             Interlocked.Exchange(ref ForcedSleepActive, 0);
 
-            GroupsWithOutput.Clear();
             PendingMergeGroups.Clear();
             QueuedMergeGroups.Clear();
 
             IsPatched = true;
 
             monitor.Log(
-                "AAI patches installed. Auto Merge is restricted to monitored machine output; Junimo Chests excluded.",
+                "AAI patches installed. Wake and Auto Merge are triggered by monitored machine minutesUntilReady completion. Junimo Chests excluded from Auto Merge.",
                 LogLevel.Info
             );
         }
@@ -176,7 +147,6 @@ internal static class AutomatePatcher
             Interlocked.Exchange(ref NormalScheduleActive, 0);
             Interlocked.Exchange(ref ForcedSleepActive, 0);
 
-            GroupsWithOutput.Clear();
             PendingMergeGroups.Clear();
             QueuedMergeGroups.Clear();
 
@@ -237,7 +207,6 @@ internal static class AutomatePatcher
                 Volatile.Read(ref WakeGeneration)
             );
 
-            GroupsWithOutput.Clear();
             PendingMergeGroups.Clear();
             QueuedMergeGroups.Clear();
         }
@@ -357,59 +326,6 @@ internal static class AutomatePatcher
         return allowed;
     }
 
-    // Dipanggil setelah TryPushOutput berhasil.
-    //
-    // __0 = IMachine
-    // __result = keberhasilan output
-    //
-    // Hanya mesin pantauan AAI yang diteruskan
-    // ke sistem Auto Merge.
-    private static void TryPushOutputPostfix(
-        object __instance,
-        object __0,
-        bool __result
-    )
-    {
-        if (!__result)
-            return;
-
-        Func<object, bool>? predicate = IsMonitoredMachine;
-
-        if (predicate is null)
-            return;
-
-        bool isMonitored;
-
-        try
-        {
-            isMonitored = predicate(__0);
-        }
-        catch (Exception ex)
-        {
-            Monitor?.Log(
-                $"AAI could not verify machine output:\n{ex}",
-                LogLevel.Warn
-            );
-
-            return;
-        }
-
-        if (!isMonitored)
-            return;
-
-        // Wake sekaligus mencatat alasan output mesin.
-        ModEntry.Instance.NotifyMonitoredMachineOutput();
-
-        // Tandai grup ini untuk Auto Merge setelah
-        // MachineGroup.Automate selesai diproses.
-        GroupsWithOutput.Add(__instance);
-
-        Monitor?.Log(
-            "Monitored machine output accepted; Auto Merge group queued after Automate completes.",
-            LogLevel.Trace
-        );
-    }
-
     private static void MachineGroupPostfix(
         object __instance,
         bool __state
@@ -423,9 +339,14 @@ internal static class AutomatePatcher
         if (depth < 0)
             Interlocked.Exchange(ref ProcessingDepth, 0);
 
-        // Grup hanya masuk antrean jika ada output
-        // dari mesin yang dipantau AAI.
-        if (!GroupsWithOutput.Remove(__instance))
+        // Periksa apakah grup ini berisi mesin yang selesai
+        // berdasarkan minutesUntilReady.
+        bool hasCompletedMonitoredMachine =
+            ModEntry.Instance.TryConsumePendingAutoMergeMachineGroup(
+                __instance
+            );
+
+        if (!hasCompletedMonitoredMachine)
             return;
 
         if (QueuedMergeGroups.Add(__instance))
@@ -433,7 +354,7 @@ internal static class AutomatePatcher
             PendingMergeGroups.Enqueue(__instance);
 
             Monitor?.Log(
-                "AAI Auto Merge: monitored machine group queued.",
+                "AAI Auto Merge: completed monitored machine group queued.",
                 LogLevel.Trace
             );
         }
@@ -441,8 +362,11 @@ internal static class AutomatePatcher
 
     private static void ProcessOnePendingMerge()
     {
-        if (Volatile.Read(ref ForcedSleepActive) == 1)
+        if (Volatile.Read(ref ForcedSleepActive) == 1 ||
+            Volatile.Read(ref NormalScheduleActive) == 1)
+        {
             return;
+        }
 
         if (PendingMergeGroups.Count == 0)
             return;
