@@ -31,8 +31,6 @@ internal sealed class ModEntry : Mod
 
     private readonly HashSet<SObject> ObservedMachines = new();
 
-    // Menyimpan lokasi setiap mesin yang dipantau.
-    // Digunakan untuk mencocokkan mesin dengan IMachine milik Automate.
     private readonly Dictionary<SObject, GameLocation>
         ObservedMachineLocations = new();
 
@@ -523,12 +521,15 @@ internal sealed class ModEntry : Mod
         );
     }
 
-    // Dipanggil oleh AutomatePatcher saat TryPushOutput berhasil.
-    // Hanya mesin yang cocok dengan daftar pantauan AAI yang lolos.
+    // Auto Merge menggunakan pemeriksaan objek langsung di area
+    // mesin Automate, bukan hanya cache ObservedMachines.
     private static bool IsMonitoredAutomateMachine(object machine)
     {
         try
         {
+            if (machine is null)
+                return false;
+
             Type machineType = machine.GetType();
 
             PropertyInfo? locationProperty = machineType.GetProperty(
@@ -564,38 +565,24 @@ internal sealed class ModEntry : Mod
             int areaWidth = ReadIntProperty(areaType, tileArea, "Width");
             int areaHeight = ReadIntProperty(areaType, tileArea, "Height");
 
-            foreach (SObject monitored in Instance.ObservedMachines)
+            if (areaWidth <= 0)
+                areaWidth = 1;
+
+            if (areaHeight <= 0)
+                areaHeight = 1;
+
+            foreach (var pair in location.Objects)
             {
-                if (!Instance.ObservedMachineLocations.TryGetValue(
-                    monitored,
-                    out GameLocation? monitoredLocation
-                ))
+                if (pair.Key.X < areaX ||
+                    pair.Key.X >= areaX + areaWidth ||
+                    pair.Key.Y < areaY ||
+                    pair.Key.Y >= areaY + areaHeight)
                 {
                     continue;
                 }
 
-                if (!ReferenceEquals(monitoredLocation, location))
-                    continue;
-
-                int tileX = (int)monitored.TileLocation.X;
-                int tileY = (int)monitored.TileLocation.Y;
-
-                // Sebagian wrapper mesin memakai area satu tile.
-                if (areaWidth <= 0 || areaHeight <= 0)
-                {
-                    if (areaX == tileX && areaY == tileY)
-                        return true;
-
-                    continue;
-                }
-
-                if (tileX >= areaX &&
-                    tileX < areaX + areaWidth &&
-                    tileY >= areaY &&
-                    tileY < areaY + areaHeight)
-                {
+                if (IsMonitoredMachine(pair.Value))
                     return true;
-                }
             }
         }
         catch (Exception ex)
